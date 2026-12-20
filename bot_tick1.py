@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple
 
 
-DEFAULT_SYMBOLS: tuple[str, ...] = ("HYPE", "SOL")
+DEFAULT_SYMBOLS: tuple[str, ...] = ("ETH", "SUI", "GOLD")
 
 SUPPORTED_SYMBOLS: Set[str] = {
     "DOGE", "SUI", "HYPE", "SOL", "BTC", "ETH", "ZEC", "GOLD"
