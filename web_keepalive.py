@@ -7,8 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 BASE_DIR = Path(__file__).resolve().parent
 LOG_FILE = BASE_DIR / "bot.log"
 CONTROL_FILE = BASE_DIR / "pair-control.json"
-SYMBOLS = ["DOGE", "SUI", "HYPE", "SOL", "BTC", "ETH", "ZEC", "GOLD"]
-DEFAULT_ENABLED = ["ETH", "SUI", "GOLD"]
+SYMBOLS = ["BTC","ETH","HYPE","SOL"]
+DEFAULT_ENABLED = ["BTC","ETH","HYPE","SOL"]
 
 PAGE = b"""<!doctype html>
 <html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>DeepX</title>
@@ -22,7 +22,7 @@ button.on{background:#075c2c;color:#fff}pre{white-space:pre-wrap;overflow-wrap:a
 </style></head><body>
 <div id=\"pairs\"></div><div id=\"status\">Loading pair status...</div><pre id=\"logs\">Loading logs...</pre>
 <script>
-const symbols=['DOGE','SUI','HYPE','SOL','BTC','ETH','ZEC','GOLD'];let enabled=[];
+const symbols=["BTC","ETH","HYPE","SOL"];let enabled=[];
 function draw(){const root=document.getElementById('pairs');root.innerHTML='';for(const s of symbols){const on=enabled.includes(s);const d=document.createElement('div');d.className='pair';const name=document.createElement('span');name.textContent=s;const b=document.createElement('button');b.textContent=on?'ON':'OFF';b.className=on?'on':'';b.onclick=()=>toggle(s,!on);d.append(name,b);root.append(d)}document.getElementById('status').textContent='ACTIVE: '+(enabled.join(', ')||'NONE')}
 async function loadStatus(){try{const r=await fetch('/api/status?t='+Date.now());const j=await r.json();enabled=j.enabled||[];draw()}catch(e){document.getElementById('status').textContent='Status unavailable'}}
 async function toggle(s,on){const next=new Set(enabled);if(on)next.add(s);else next.delete(s);try{const r=await fetch('/api/pairs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:[...next]})});if(!r.ok)throw Error('save failed');await loadStatus()}catch(e){alert('Could not update pair: '+e)}}
