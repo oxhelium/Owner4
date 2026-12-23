@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple
 
 
-DEFAULT_SYMBOLS: tuple[str, ...] = ("ETH", "SUI", "GOLD")
+DEFAULT_SYMBOLS: tuple[str, ...] = ("BTC", "ETH", "HYPE", "SOL")
 
 SUPPORTED_SYMBOLS: Set[str] = {
     "DOGE", "SUI", "HYPE", "SOL", "BTC", "ETH", "ZEC", "GOLD"
@@ -164,13 +164,13 @@ class BotConfig:
 
     min_notional_usdc: Decimal = field(
         default_factory=lambda: Decimal(
-            os.getenv("MIN_NOTIONAL_USDC", "4500")
+            os.getenv("MIN_NOTIONAL_USDC", "2250")
         )
     )
 
     max_notional_usdc: Decimal = field(
         default_factory=lambda: Decimal(
-            os.getenv("MAX_NOTIONAL_USDC", "5000")
+            os.getenv("MAX_NOTIONAL_USDC", "2500")
         )
     )
 
@@ -249,24 +249,9 @@ class PerpAutonomousBot:
 
     def _next_initial_side(self, sym: str) -> bool:
         sym = sym.upper()
-
-        if sym == "HYPE":
-            return True
-
-        sides = {
-            "DOGE": True,
-            "SUI": False,
-            "HYPE": True,
-            "SOL": False,
-            "BTC": True,
-            "ETH": False,
-            "ZEC": True,
-            "GOLD": False,
-        }
-        if sym in sides:
-            return sides[sym]
-
-        raise ValueError(f"Unsupported symbol: {sym}")
+        if sym not in SUPPORTED_SYMBOLS:
+            raise ValueError(f"Unsupported symbol: {sym}")
+        return self._open_side_map.setdefault(sym, bool(random.getrandbits(1)))
 
     async def _emit(self, line: str) -> None:
         async with self._io_lock:
@@ -1086,7 +1071,7 @@ class PerpAutonomousBot:
 
         self._enabled.add(sym)
 
-        self._open_side_map[sym] = self._next_initial_side(sym)
+        self._open_side_map.setdefault(sym, bool(random.getrandbits(1)))
 
         await asyncio.to_thread(
             self._get_spec,
@@ -1192,6 +1177,15 @@ class PerpAutonomousBot:
         }
 
         async with self._ctrl_lock:
+
+            # On the first startup, randomly distribute exactly half the
+            # markets to Long and the remainder to Short (odd count rounds up).
+            if not self._enabled and target:
+                shuffled = list(target)
+                random.shuffle(shuffled)
+                long_count = (len(shuffled) + 1) // 2
+                for index, market in enumerate(shuffled):
+                    self._open_side_map[market] = index < long_count
 
             for sym in list(self._enabled - target):
 
