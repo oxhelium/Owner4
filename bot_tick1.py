@@ -175,11 +175,8 @@ class BotConfig:
         )
     )
 
-    poll_interval_sec: float = field(
-        default_factory=lambda: float(
-            os.getenv("POLL_INTERVAL_SEC", "0.10")
-        )
-    )
+    poll_interval_sec: float = 0.10
+    close_retry_interval_sec: float = 0.25
 
     auto_restart_loop: bool = field(
         default_factory=lambda: os.getenv(
@@ -236,6 +233,7 @@ class PerpAutonomousBot:
         self._entry_price_raw: Dict[str, int] = {}
         self._open_side_map: Dict[str, bool] = {}
         self._next_entry_at: Dict[str, float] = {}
+        self._next_close_at: Dict[str, float] = {}
 
         self._stop = asyncio.Event()
         self._ctrl_lock = asyncio.Lock()
@@ -631,7 +629,7 @@ class PerpAutonomousBot:
             active_orders,
         )
 
-    async def _submit_limit_taker(
+    async def _submit_ioc_taker(
         self,
         *,
         sym: str,
@@ -646,14 +644,13 @@ class PerpAutonomousBot:
             return
 
         res = await asyncio.to_thread(
-            self.client.perp_market.place_perp_order_limit,
+            self.client.perp_market.place_perp_order_ioc,
             market_id=market_id,
             is_long=is_long,
             size=int(size_raw),
             price=int(price_raw),
             take_profit=None,
-            stop_loss=None,
-            post_only=0,
+            reduce_only=False,
         )
 
         oid = self._extract_order_id(res)
@@ -669,6 +666,10 @@ class PerpAutonomousBot:
             )
 
         if is_close_order:
+
+            self._next_close_at[sym] = (
+                time.monotonic() + self.cfg.close_retry_interval_sec
+            )
 
             await self.log_close(
                 sym,
@@ -686,67 +687,6 @@ class PerpAutonomousBot:
                 is_long,
                 int(price_raw),
             )
-
-    async def _atomic_modify_taker(
-        self,
-        *,
-        sym: str,
-        market_id: int,
-        order_id: int,
-        is_long: bool,
-        new_price_raw: int,
-        remaining_size_raw: int,
-        is_close_order: bool,
-    ) -> None:
-
-        if int(remaining_size_raw) <= 0:
-            return
-
-        try:
-
-            res = await asyncio.to_thread(
-                self.client.perp_market.modify_order,
-                market_id=market_id,
-                order_id=int(order_id),
-                is_long=is_long,
-                price=int(new_price_raw),
-                size=int(remaining_size_raw),
-                new_total_quantity=None,
-                take_profit=None,
-                stop_loss=None,
-                post_only=0,
-            )
-
-        except Exception as exc:
-
-            if (
-                "OrderNotFound" in str(exc)
-                or "22_13" in str(exc)
-            ):
-
-                self._tracked.pop(sym, None)
-                return
-
-            raise
-
-        new_oid = self._extract_order_id(
-            res,
-            fallback=int(order_id),
-        )
-
-        self._tracked[sym] = TrackedOrder(
-            int(new_oid),
-            is_long,
-            is_close_order,
-            int(new_price_raw),
-            int(remaining_size_raw),
-        )
-
-        await self.log_modify(
-            sym,
-            is_long,
-            int(new_price_raw),
-        )
 
     async def _cancel_order(
         self,
@@ -811,74 +751,36 @@ class PerpAutonomousBot:
 
                     close_is_long = not pos_is_long
 
-                    expected_close_price = self._tick1_price_raw(
+                    if active_orders:
+                        for order in active_orders:
+                            await self._cancel_order(
+                                sym,
+                                spec.market_id,
+                                int(getattr(order, "order_id")),
+                            )
+                        continue
+
+                    if time.monotonic() < self._next_close_at.get(sym, 0.0):
+                        await asyncio.sleep(self.cfg.poll_interval_sec)
+                        continue
+
+                    close_price = self._tick1_price_raw(
                         sym=sym,
                         best_bid_raw=best_bid_raw,
                         best_ask_raw=best_ask_raw,
                         is_long=close_is_long,
                         is_close_order=True,
-                        entry_price_raw=(
-                            entry_raw if entry_raw > 0 else None
-                        ),
+                        entry_price_raw=entry_raw if entry_raw > 0 else None,
                     )
 
-                    if active_orders:
-
-                        order = active_orders[0]
-
-                        oid = int(
-                            getattr(order, "order_id")
-                        )
-
-                        detail = await asyncio.to_thread(
-                            self._fetch_order_detail,
-                            oid,
-                        )
-
-                        rem_raw = (
-                            int(getattr(detail, "size_remain", 0))
-                            if detail is not None
-                            else pos_size_raw
-                        )
-
-                        target_rem = min(
-                            pos_size_raw,
-                            rem_raw,
-                        )
-
-                        prev = self._tracked.get(sym)
-
-                        last_price = (
-                            prev.target_price_raw
-                            if prev and prev.is_close_order
-                            else -1
-                        )
-
-                        if (
-                            target_rem > 0
-                            and expected_close_price != last_price
-                        ):
-
-                            await self._atomic_modify_taker(
-                                sym=sym,
-                                market_id=spec.market_id,
-                                order_id=oid,
-                                is_long=close_is_long,
-                                new_price_raw=expected_close_price,
-                                remaining_size_raw=target_rem,
-                                is_close_order=True,
-                            )
-
-                    else:
-
-                        await self._submit_limit_taker(
-                            sym=sym,
-                            market_id=spec.market_id,
-                            is_long=close_is_long,
-                            size_raw=pos_size_raw,
-                            price_raw=expected_close_price,
-                            is_close_order=True,
-                        )
+                    await self._submit_ioc_taker(
+                        sym=sym,
+                        market_id=spec.market_id,
+                        is_long=close_is_long,
+                        size_raw=pos_size_raw,
+                        price_raw=close_price,
+                        is_close_order=True,
+                    )
 
                 else:
 
@@ -887,126 +789,41 @@ class PerpAutonomousBot:
                     open_side = self._next_initial_side(sym)
 
                     if active_orders:
-
-                        order = active_orders[0]
-
-                        oid = int(
-                            getattr(order, "order_id")
-                        )
-
-                        detail = await asyncio.to_thread(
-                            self._fetch_order_detail,
-                            oid,
-                        )
-
-                        if detail is None:
-
-                            self._tracked.pop(sym, None)
-
-                            await asyncio.sleep(
-                                self.cfg.poll_interval_sec
+                        for order in active_orders:
+                            await self._cancel_order(
+                                sym,
+                                spec.market_id,
+                                int(getattr(order, "order_id")),
                             )
+                        continue
 
-                            continue
-
-                        orig_raw = int(
-                            getattr(detail, "size", 0)
-                        )
-
-                        rem_raw = int(
-                            getattr(detail, "size_remain", 0)
-                        )
-
-                        filled_raw = int(
-                            getattr(
-                                detail,
-                                "size_filled",
-                                max(0, orig_raw - rem_raw),
+                    if time.monotonic() < self._next_entry_at.get(sym, 0.0):
+                        await asyncio.sleep(
+                            min(
+                                self.cfg.poll_interval_sec,
+                                max(0.0, self._next_entry_at[sym] - time.monotonic()),
                             )
                         )
+                        continue
 
-                        if rem_raw <= 0:
+                    open_sz = self._open_size_raw(mark_raw, sym)
 
-                            self._tracked.pop(sym, None)
+                    open_pr = self._tick1_price_raw(
+                        sym=sym,
+                        best_bid_raw=best_bid_raw,
+                        best_ask_raw=best_ask_raw,
+                        is_long=open_side,
+                        is_close_order=False,
+                    )
 
-                            await asyncio.sleep(
-                                self.cfg.poll_interval_sec
-                            )
-
-                            continue
-
-                        expected_open_price = self._tick1_price_raw(
-                            sym=sym,
-                            best_bid_raw=best_bid_raw,
-                            best_ask_raw=best_ask_raw,
-                            is_long=open_side,
-                            is_close_order=False,
-                        )
-
-                        prev = self._tracked.get(sym)
-
-                        last_price = (
-                            prev.target_price_raw
-                            if prev and not prev.is_close_order
-                            else -1
-                        )
-
-                        if expected_open_price != last_price:
-
-                            if filled_raw > 0 and rem_raw > 0:
-
-                                await self._cancel_order(
-                                    sym,
-                                    spec.market_id,
-                                    oid,
-                                )
-
-                                continue
-
-                            await self._atomic_modify_taker(
-                                sym=sym,
-                                market_id=spec.market_id,
-                                order_id=oid,
-                                is_long=open_side,
-                                new_price_raw=expected_open_price,
-                                remaining_size_raw=rem_raw,
-                                is_close_order=False,
-                            )
-
-                    else:
-
-                        self._tracked.pop(sym, None)
-
-                        if time.monotonic() < self._next_entry_at.get(sym, 0.0):
-                            await asyncio.sleep(
-                                min(
-                                    self.cfg.poll_interval_sec,
-                                    max(0.0, self._next_entry_at[sym] - time.monotonic()),
-                                )
-                            )
-                            continue
-
-                        open_sz = self._open_size_raw(
-                            mark_raw,
-                            sym,
-                        )
-
-                        open_pr = self._tick1_price_raw(
-                            sym=sym,
-                            best_bid_raw=best_bid_raw,
-                            best_ask_raw=best_ask_raw,
-                            is_long=open_side,
-                            is_close_order=False,
-                        )
-
-                        await self._submit_limit_taker(
-                            sym=sym,
-                            market_id=spec.market_id,
-                            is_long=open_side,
-                            size_raw=open_sz,
-                            price_raw=open_pr,
-                            is_close_order=False,
-                        )
+                    await self._submit_ioc_taker(
+                        sym=sym,
+                        market_id=spec.market_id,
+                        is_long=open_side,
+                        size_raw=open_sz,
+                        price_raw=open_pr,
+                        is_close_order=False,
+                    )
 
             except asyncio.CancelledError:
                 break
