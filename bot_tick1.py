@@ -8,6 +8,7 @@ import random
 import re
 import shlex
 import sys
+import time
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -16,10 +17,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple
 
 
-DEFAULT_SYMBOLS: tuple[str, ...] = ("BTC", "ETH", "HYPE", "SOL")
+DEFAULT_SYMBOLS: tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE")
 
 SUPPORTED_SYMBOLS: Set[str] = {
-    "DOGE", "SUI", "HYPE", "SOL", "BTC", "ETH", "ZEC", "GOLD"
+    "BTC", "ETH", "SOL", "HYPE"
 }
 
 MARKET_ID_MAP: Dict[str, int] = {
@@ -162,17 +163,9 @@ class BotConfig:
         default_factory=lambda: os.getenv("NET") or None
     )
 
-    min_notional_usdc: Decimal = field(
-        default_factory=lambda: Decimal(
-            os.getenv("MIN_NOTIONAL_USDC", "2250")
-        )
-    )
-
-    max_notional_usdc: Decimal = field(
-        default_factory=lambda: Decimal(
-            os.getenv("MAX_NOTIONAL_USDC", "2500")
-        )
-    )
+    min_notional_usdc: Decimal = Decimal("2000")
+    max_notional_usdc: Decimal = Decimal("3000")
+    cycle_interval_sec: float = 15.0
 
     default_is_long: bool = True
 
@@ -184,7 +177,7 @@ class BotConfig:
 
     poll_interval_sec: float = field(
         default_factory=lambda: float(
-            os.getenv("POLL_INTERVAL_SEC", "0.25")
+            os.getenv("POLL_INTERVAL_SEC", "0.10")
         )
     )
 
@@ -242,6 +235,7 @@ class PerpAutonomousBot:
         self._tracked: Dict[str, TrackedOrder] = {}
         self._entry_price_raw: Dict[str, int] = {}
         self._open_side_map: Dict[str, bool] = {}
+        self._next_entry_at: Dict[str, float] = {}
 
         self._stop = asyncio.Event()
         self._ctrl_lock = asyncio.Lock()
@@ -461,40 +455,21 @@ class PerpAutonomousBot:
         entry_price_raw: Optional[int] = None,
     ) -> int:
         """
-        Place one extra tick beyond the current same-side top of book.
-        Long: one tick below best bid. Short: one tick above best ask.
-        This keeps a small passive buffer without moving far from the market.
+        Aggressive marketable-limit pricing for Taker execution.
+        Buy orders cross one tick above best ask; sell orders cross
+        one tick below best bid. The limit caps execution price.
         """
         spec = self._get_spec(sym)
         tick = max(1, spec.tick_size_raw)
 
         if is_long:
-            anchor = best_bid_raw if best_bid_raw > 0 else best_ask_raw
-            snapped = self._snap_price_raw(anchor, spec, is_long=True)
-            price_raw = max(tick, snapped - tick)
-
-            # Keep at least one tick below the ask if the book is valid.
-            if best_ask_raw > 0 and price_raw >= best_ask_raw:
-                price_raw = max(
-                    tick,
-                    self._snap_price_raw(
-                        best_ask_raw - tick,
-                        spec,
-                        is_long=True,
-                    ),
-                )
-        else:
             anchor = best_ask_raw if best_ask_raw > 0 else best_bid_raw
             snapped = self._snap_price_raw(anchor, spec, is_long=False)
             price_raw = snapped + tick
-
-            # Keep at least one tick above the bid if the book is valid.
-            if best_bid_raw > 0 and price_raw <= best_bid_raw:
-                price_raw = self._snap_price_raw(
-                    best_bid_raw + tick,
-                    spec,
-                    is_long=False,
-                )
+        else:
+            anchor = best_bid_raw if best_bid_raw > 0 else best_ask_raw
+            snapped = self._snap_price_raw(anchor, spec, is_long=True)
+            price_raw = max(tick, snapped - tick)
 
         return int(price_raw)
 
@@ -656,7 +631,7 @@ class PerpAutonomousBot:
             active_orders,
         )
 
-    async def _submit_limit_maker(
+    async def _submit_limit_taker(
         self,
         *,
         sym: str,
@@ -678,7 +653,7 @@ class PerpAutonomousBot:
             price=int(price_raw),
             take_profit=None,
             stop_loss=None,
-            post_only=1,
+            post_only=0,
         )
 
         oid = self._extract_order_id(res)
@@ -704,6 +679,7 @@ class PerpAutonomousBot:
         else:
 
             self._entry_price_raw[sym] = int(price_raw)
+            self._next_entry_at[sym] = time.monotonic() + self.cfg.cycle_interval_sec
 
             await self.log_open(
                 sym,
@@ -711,7 +687,7 @@ class PerpAutonomousBot:
                 int(price_raw),
             )
 
-    async def _atomic_modify_maker(
+    async def _atomic_modify_taker(
         self,
         *,
         sym: str,
@@ -738,7 +714,7 @@ class PerpAutonomousBot:
                 new_total_quantity=None,
                 take_profit=None,
                 stop_loss=None,
-                post_only=1,
+                post_only=0,
             )
 
         except Exception as exc:
@@ -883,7 +859,7 @@ class PerpAutonomousBot:
                             and expected_close_price != last_price
                         ):
 
-                            await self._atomic_modify_maker(
+                            await self._atomic_modify_taker(
                                 sym=sym,
                                 market_id=spec.market_id,
                                 order_id=oid,
@@ -895,7 +871,7 @@ class PerpAutonomousBot:
 
                     else:
 
-                        await self._submit_limit_maker(
+                        await self._submit_limit_taker(
                             sym=sym,
                             market_id=spec.market_id,
                             is_long=close_is_long,
@@ -987,7 +963,7 @@ class PerpAutonomousBot:
 
                                 continue
 
-                            await self._atomic_modify_maker(
+                            await self._atomic_modify_taker(
                                 sym=sym,
                                 market_id=spec.market_id,
                                 order_id=oid,
@@ -1000,6 +976,15 @@ class PerpAutonomousBot:
                     else:
 
                         self._tracked.pop(sym, None)
+
+                        if time.monotonic() < self._next_entry_at.get(sym, 0.0):
+                            await asyncio.sleep(
+                                min(
+                                    self.cfg.poll_interval_sec,
+                                    max(0.0, self._next_entry_at[sym] - time.monotonic()),
+                                )
+                            )
+                            continue
 
                         open_sz = self._open_size_raw(
                             mark_raw,
@@ -1014,7 +999,7 @@ class PerpAutonomousBot:
                             is_close_order=False,
                         )
 
-                        await self._submit_limit_maker(
+                        await self._submit_limit_taker(
                             sym=sym,
                             market_id=spec.market_id,
                             is_long=open_side,
