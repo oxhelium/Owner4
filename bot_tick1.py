@@ -678,7 +678,7 @@ class PerpAutonomousBot:
             price=int(price_raw),
             take_profit=None,
             stop_loss=None,
-            post_only=0,
+            post_only=1,
         )
 
         oid = self._extract_order_id(res)
@@ -738,7 +738,7 @@ class PerpAutonomousBot:
                 new_total_quantity=None,
                 take_profit=None,
                 stop_loss=None,
-                post_only=0,
+                post_only=1,
             )
 
         except Exception as exc:
