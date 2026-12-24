@@ -184,7 +184,7 @@ class BotConfig:
 
     poll_interval_sec: float = field(
         default_factory=lambda: float(
-            os.getenv("POLL_INTERVAL_SEC", "1.0")
+            os.getenv("POLL_INTERVAL_SEC", "0.25")
         )
     )
 
@@ -460,73 +460,43 @@ class PerpAutonomousBot:
         is_close_order: bool,
         entry_price_raw: Optional[int] = None,
     ) -> int:
-
+        """
+        Place one extra tick beyond the current same-side top of book.
+        Long: one tick below best bid. Short: one tick above best ask.
+        This keeps a small passive buffer without moving far from the market.
+        """
         spec = self._get_spec(sym)
-
         tick = max(1, spec.tick_size_raw)
 
-        raw_tick1 = (
-            best_bid_raw if is_long else best_ask_raw
-        )
+        if is_long:
+            anchor = best_bid_raw if best_bid_raw > 0 else best_ask_raw
+            snapped = self._snap_price_raw(anchor, spec, is_long=True)
+            price_raw = max(tick, snapped - tick)
 
-        price_raw = self._snap_price_raw(
-            raw_tick1,
-            spec,
-            is_long=is_long,
-        )
+            # Keep at least one tick below the ask if the book is valid.
+            if best_ask_raw > 0 and price_raw >= best_ask_raw:
+                price_raw = max(
+                    tick,
+                    self._snap_price_raw(
+                        best_ask_raw - tick,
+                        spec,
+                        is_long=True,
+                    ),
+                )
+        else:
+            anchor = best_ask_raw if best_ask_raw > 0 else best_bid_raw
+            snapped = self._snap_price_raw(anchor, spec, is_long=False)
+            price_raw = snapped + tick
 
-        if is_long and best_ask_raw > 0 and price_raw >= best_ask_raw:
-
-            price_raw = max(
-                tick,
-                self._snap_price_raw(
-                    best_ask_raw - tick,
+            # Keep at least one tick above the bid if the book is valid.
+            if best_bid_raw > 0 and price_raw <= best_bid_raw:
+                price_raw = self._snap_price_raw(
+                    best_bid_raw + tick,
                     spec,
-                    is_long=True,
-                ),
-            )
+                    is_long=False,
+                )
 
-        elif (
-            not is_long
-            and best_bid_raw > 0
-            and price_raw <= best_bid_raw
-        ):
-
-            price_raw = self._snap_price_raw(
-                best_bid_raw + tick,
-                spec,
-                is_long=False,
-            )
-
-        if (
-            is_close_order
-            and entry_price_raw is not None
-            and entry_price_raw > 0
-            and price_raw == entry_price_raw
-        ):
-
-            if is_long:
-
-                candidate = entry_price_raw - tick
-
-                if best_ask_raw <= 0 or candidate < best_ask_raw:
-                    price_raw = max(tick, candidate)
-                else:
-                    price_raw = entry_price_raw + tick
-
-            else:
-
-                candidate = entry_price_raw + tick
-
-                if best_bid_raw <= 0 or candidate > best_bid_raw:
-                    price_raw = candidate
-                else:
-                    price_raw = max(
-                        tick,
-                        entry_price_raw - tick,
-                    )
-
-        return price_raw
+        return int(price_raw)
 
     def _random_entry_notional(self) -> Decimal:
         low = int(self.cfg.min_notional_usdc * 100)
@@ -708,7 +678,7 @@ class PerpAutonomousBot:
             price=int(price_raw),
             take_profit=None,
             stop_loss=None,
-            post_only=1,
+            post_only=0,
         )
 
         oid = self._extract_order_id(res)
@@ -768,7 +738,7 @@ class PerpAutonomousBot:
                 new_total_quantity=None,
                 take_profit=None,
                 stop_loss=None,
-                post_only=1,
+                post_only=0,
             )
 
         except Exception as exc:
