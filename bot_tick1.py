@@ -54,8 +54,7 @@ def _short_err(exc: Exception) -> str:
     if m:
         return m.group(1)
 
-    head = raw.split(":", 1)[0].strip()
-    return head[:62].rstrip() + "..." if len(head) > 65 else head
+    return raw[:240]
 
 
 def _load_dotenv_if_present() -> None:
