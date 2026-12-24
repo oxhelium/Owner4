@@ -650,7 +650,7 @@ class PerpAutonomousBot:
             size=int(size_raw),
             price=int(price_raw),
             take_profit=None,
-            reduce_only=False,
+            reduce_only=is_close_order,
         )
 
         oid = self._extract_order_id(res)
