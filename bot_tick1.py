@@ -224,6 +224,7 @@ class PerpAutonomousBot:
             private_key=cfg.private_key,
             subaccount=cfg.subaccount,
             net=cfg.net,
+            wait_for_finalized=False,
         )
 
         self._specs: Dict[str, MarketSpecCache] = {}
