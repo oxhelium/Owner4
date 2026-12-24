@@ -734,7 +734,11 @@ class PerpAutonomousBot:
                         await asyncio.sleep(self.cfg.poll_interval_sec)
                         continue
 
-                    close_price = int(mark_raw)
+                    close_price = self._snap_price_raw(
+                        mark_raw,
+                        spec,
+                        close_is_long,
+                    )
 
                     await self._submit_ioc_taker(
                         sym=sym,
@@ -771,7 +775,11 @@ class PerpAutonomousBot:
 
                     open_sz = self._open_size_raw(mark_raw, sym)
 
-                    open_pr = int(mark_raw)
+                    open_pr = self._snap_price_raw(
+                        mark_raw,
+                        spec,
+                        open_side,
+                    )
 
                     await self._submit_ioc_taker(
                         sym=sym,
