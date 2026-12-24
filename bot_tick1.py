@@ -621,7 +621,6 @@ class PerpAutonomousBot:
             is_long=is_long,
             size=int(size_raw),
             price=int(price_raw),
-            take_profit=None,
             reduce_only=is_close_order,
         )
 
