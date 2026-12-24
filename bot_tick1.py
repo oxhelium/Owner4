@@ -443,35 +443,6 @@ class PerpAutonomousBot:
 
         return fallback_mark_raw, fallback_mark_raw
 
-    def _tick1_price_raw(
-        self,
-        *,
-        sym: str,
-        best_bid_raw: int,
-        best_ask_raw: int,
-        is_long: bool,
-        is_close_order: bool,
-        entry_price_raw: Optional[int] = None,
-    ) -> int:
-        """
-        Aggressive marketable-limit pricing for Taker execution.
-        Buy orders cross one tick above best ask; sell orders cross
-        one tick below best bid. The limit caps execution price.
-        """
-        spec = self._get_spec(sym)
-        tick = max(1, spec.tick_size_raw)
-
-        if is_long:
-            anchor = best_ask_raw if best_ask_raw > 0 else best_bid_raw
-            snapped = self._snap_price_raw(anchor, spec, is_long=False)
-            price_raw = snapped + tick
-        else:
-            anchor = best_bid_raw if best_bid_raw > 0 else best_ask_raw
-            snapped = self._snap_price_raw(anchor, spec, is_long=True)
-            price_raw = max(tick, snapped - tick)
-
-        return int(price_raw)
-
     def _random_entry_notional(self) -> Decimal:
         low = int(self.cfg.min_notional_usdc * 100)
         high = int(self.cfg.max_notional_usdc * 100)
@@ -765,14 +736,7 @@ class PerpAutonomousBot:
                         await asyncio.sleep(self.cfg.poll_interval_sec)
                         continue
 
-                    close_price = self._tick1_price_raw(
-                        sym=sym,
-                        best_bid_raw=best_bid_raw,
-                        best_ask_raw=best_ask_raw,
-                        is_long=close_is_long,
-                        is_close_order=True,
-                        entry_price_raw=entry_raw if entry_raw > 0 else None,
-                    )
+                    close_price = int(mark_raw)
 
                     await self._submit_ioc_taker(
                         sym=sym,
@@ -809,13 +773,7 @@ class PerpAutonomousBot:
 
                     open_sz = self._open_size_raw(mark_raw, sym)
 
-                    open_pr = self._tick1_price_raw(
-                        sym=sym,
-                        best_bid_raw=best_bid_raw,
-                        best_ask_raw=best_ask_raw,
-                        is_long=open_side,
-                        is_close_order=False,
-                    )
+                    open_pr = int(mark_raw)
 
                     await self._submit_ioc_taker(
                         sym=sym,
