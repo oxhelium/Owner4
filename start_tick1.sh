@@ -3,6 +3,9 @@ set -u
 
 cd "$(dirname "$0")"
 
+# Reset stale dashboard selections so every fresh worker starts with all eight markets.
+rm -f pair-control.json
+
 export PYTHONUNBUFFERED=1
 export INITIAL_SYMBOLS="${INITIAL_SYMBOLS:-BTC,ETH,SOL,DOGE,HYPE,ZEC,SUI,GOLD}"
 
