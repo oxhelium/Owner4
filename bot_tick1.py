@@ -530,10 +530,11 @@ class PerpAutonomousBot:
         mark_price_raw: int,
         sym: str,
     ) -> int:
-        """Use the subaccount's entire currently free perp collateral.
+        """Size an entry from 95% of unified account equity and effective leverage.
 
         DeepX leverage values are scaled by 1,000 (e.g. 10x = 10,000).
-        The free-deposit amount and mark price are both quote-token base units.
+        Equity is read in USDC from the subaccount portfolio API; the mark
+        price and resulting quantity use the market's chain base units.
         """
         spec = self._get_spec(sym)
         if int(mark_price_raw) <= 0:
