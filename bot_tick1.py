@@ -903,15 +903,7 @@ class PerpAutonomousBot:
 
         async with self._ctrl_lock:
 
-            # On the first startup, randomly distribute exactly half the
-            # markets to Long and the remainder to Short (odd count rounds up).
-            if not self._enabled and target:
-                shuffled = list(target)
-                random.shuffle(shuffled)
-                long_count = (len(shuffled) + 1) // 2
-                for index, market in enumerate(shuffled):
-                    self._open_side_map[market] = index < long_count
-
+            # Each market keeps its configured ORDER_SEQUENCE side.
             for sym in list(self._enabled - target):
 
                 await self._disable_locked(sym)
@@ -1149,26 +1141,26 @@ class PerpAutonomousBot:
             await asyncio.sleep(remaining_slot)
 
     async def sequential_trading_loop(self) -> None:
+        # Keep a persistent cursor: an error on (for example) SOL must never
+        # restart the whole cycle at BTC/ETH. Retry the same market until its
+        # open-and-close sequence completes, then advance exactly one market.
+        index = 0
         while not self._stop.is_set():
-            progressed = False
-            for sym, side in ORDER_SEQUENCE:
-                if self._stop.is_set():
-                    break
-                if sym not in self._enabled:
-                    continue
-                progressed = True
-                try:
-                    await self._trade_sequence_pair(sym, side)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    await self.log_error(sym, exc)
-                    # Do not let an error create parallel trades. Retry this
-                    # same pair after a short pause before moving on.
-                    await asyncio.sleep(1.0)
-                    break
-            if not progressed:
-                await asyncio.sleep(0.5)
+            sym, side = ORDER_SEQUENCE[index]
+            if sym not in self._enabled:
+                await asyncio.sleep(0.25)
+                index = (index + 1) % len(ORDER_SEQUENCE)
+                continue
+            try:
+                await self._trade_sequence_pair(sym, side)
+                index = (index + 1) % len(ORDER_SEQUENCE)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self.log_error(sym, exc)
+                # Stay on this market. Never restart at BTC and never start a
+                # second market while this market's sequence is unresolved.
+                await asyncio.sleep(1.0)
 
     async def terminal_loop(self) -> None:
 
