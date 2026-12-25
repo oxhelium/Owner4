@@ -480,8 +480,12 @@ class PerpAutonomousBot:
             raise ValueError(f"{sym}: effective leverage is zero")
 
         # Notional = free collateral x effective leverage. No fixed notional cap.
+        # Use exactly 95% of currently free perp collateral as the
+        # margin budget, then apply only DeepX's effective (account/market
+        # capped) leverage. Keep 5% uncommitted as a margin/fee buffer.
         numerator = (
             Decimal(free_raw)
+            * Decimal("0.95")
             * Decimal(leverage_scaled)
             * (Decimal(10) ** spec.base_decimals)
         )
@@ -1087,35 +1091,13 @@ class PerpAutonomousBot:
             remaining = max(0, target_size - current_size)
             if remaining <= 0:
                 break
-            try:
-                await self._maintain_sequence_limit(
-                    sym=sym,
-                    market_id=spec.market_id,
-                    is_long=is_long,
-                    remaining_size=remaining,
-                    is_close=False,
-                )
-            except Exception as exc:
-                # DeepX may enforce a collateral-pool cap below the account's
-                # reported effective leverage. On this specific rejection only,
-                # step down the requested size and retry the same market.
-                err = str(exc).lower().replace("_", "")
-                if "leverageexceededcp" not in err:
-                    raise
-                step = max(1, spec.step_size_raw)
-                reduced = ((int(target_size) * 95 // 100) // step) * step
-                if reduced < spec.min_order_size_raw or reduced >= target_size:
-                    raise RuntimeError(
-                        f"{sym}: LeverageExceededCp persists at minimum valid size; "
-                        "check market collateral-pool capacity and account margin"
-                    ) from exc
-                target_size = reduced
-                await self._emit(
-                    f"{_now_str()} | Risk Resize | {sym} | "
-                    f"LeverageExceededCp; retrying at {target_size} raw "
-                    f"(5% smaller)"
-                )
-                continue
+            await self._maintain_sequence_limit(
+                sym=sym,
+                market_id=spec.market_id,
+                is_long=is_long,
+                remaining_size=remaining,
+                is_close=False,
+            )
             await asyncio.sleep(self.cfg.poll_interval_sec)
 
         current_size, current_side, entry_price = await asyncio.to_thread(
