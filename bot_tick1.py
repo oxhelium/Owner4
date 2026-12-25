@@ -979,20 +979,109 @@ class PerpAutonomousBot:
             return max(tick, ((int(raw) + tick - 1) // tick) * tick)
         return max(tick, (int(raw) // tick) * tick)
 
+    def _find_sequence_limit_order(self, sym: str, is_long: bool):
+        """Return this market's active GTC limit order for the requested side."""
+        spec = self._get_spec(sym)
+        orders = self.client.perp_market.user_active_orders(
+            user=self.cfg.subaccount
+        )
+        for order in orders:
+            if int(getattr(order, "market_id", -1)) != spec.market_id:
+                continue
+            order_id = int(getattr(order, "order_id"))
+            detail = self.client.perp_market.order_info(
+                user=self.cfg.subaccount,
+                order_id=order_id,
+            )
+            if (
+                bool(getattr(detail, "is_long", False)) == bool(is_long)
+                and int(getattr(detail, "order_type", -1)) == 0
+                and int(getattr(detail, "size_remain", 0)) > 0
+            ):
+                return (
+                    order_id,
+                    int(getattr(detail, "price", 0)),
+                    int(getattr(detail, "size_remain", 0)),
+                )
+        return None
+
+    async def _maintain_sequence_limit(
+        self,
+        *,
+        sym: str,
+        market_id: int,
+        is_long: bool,
+        remaining_size: int,
+        is_close: bool,
+    ) -> None:
+        if remaining_size <= 0:
+            return
+
+        # Best ask for buys / best bid for sells: a marketable GTC limit.
+        # post_only=0 permits the order to execute as Taker immediately.
+        price = await asyncio.to_thread(
+            self._taker_price_raw, sym, is_long
+        )
+        existing = await asyncio.to_thread(
+            self._find_sequence_limit_order, sym, is_long
+        )
+
+        if existing is None:
+            result = await asyncio.to_thread(
+                self.client.perp_market.place_perp_order,
+                market_id=market_id,
+                is_long=is_long,
+                size=int(remaining_size),
+                price=int(price),
+                order_type=0,       # Limit GTC
+                post_only=0,        # Taker allowed
+                reduce_only=is_close,
+            )
+            order_id = self._extract_order_id(result)
+            await self._emit(
+                f"{_now_str()} | Submit | {sym} | "
+                f"{'Close' if is_close else 'Open'} | "
+                f"{'Long' if is_long else 'Short'} | {price}"
+                + (f" | OrderID={order_id}" if order_id is not None else "")
+            )
+            return
+
+        order_id, old_price, old_remaining = existing
+        # Only send an atomic Modify when the price or unfilled quantity changed.
+        if old_price != price or old_remaining != remaining_size:
+            result = await asyncio.to_thread(
+                self.client.perp_market.modify_order,
+                market_id=market_id,
+                order_id=order_id,
+                is_long=is_long,
+                price=int(price),
+                size=int(remaining_size),
+                order_type=0,       # Limit GTC
+                post_only=0,        # Taker allowed
+                reduce_only=is_close,
+            )
+            new_id = self._extract_order_id(result, fallback=order_id)
+            await self._emit(
+                f"{_now_str()} | Modify | {sym} | "
+                f"{'Close' if is_close else 'Open'} | "
+                f"{'Long' if is_long else 'Short'} | {price}"
+                + (f" | OrderID={new_id}" if new_id is not None else "")
+            )
+
     async def _trade_sequence_pair(self, sym: str, is_long: bool) -> None:
         started = time.monotonic()
         spec = await asyncio.to_thread(self._get_spec, sym)
-        mark = await asyncio.to_thread(
+        mark = int(await asyncio.to_thread(
             self.client.perp_market.mark_price_for, market_id=spec.market_id
-        )
-        target_size = await asyncio.to_thread(self._open_size_raw, int(mark), sym)
+        ))
+        target_size = await asyncio.to_thread(self._open_size_raw, mark, sym)
         await self._emit(
             f"{_now_str()} | Cycle | {sym} | {'LONG' if is_long else 'SHORT'} "
             f"| Full free collateral size={target_size}"
         )
 
-        # Complete entry: IOC remainder is re-quoted and resubmitted from the
-        # observed position size. Never submit the already-filled quantity again.
+        # Entry: keep one GTC limit order alive and amend it in-place through
+        # DeepX modify_order (one atomic modify transaction), never IOC cancel/re-submit.
         while not self._stop.is_set():
             current_size, current_side, _ = await asyncio.to_thread(
                 self._read_position_for_sequence, sym
@@ -1006,14 +1095,12 @@ class PerpAutonomousBot:
             remaining = max(0, target_size - current_size)
             if remaining <= 0:
                 break
-            price = await asyncio.to_thread(self._taker_price_raw, sym, is_long)
-            await asyncio.to_thread(
-                self.client.perp_market.place_perp_order_ioc,
+            await self._maintain_sequence_limit(
+                sym=sym,
                 market_id=spec.market_id,
                 is_long=is_long,
-                size=remaining,
-                price=price,
-                reduce_only=False,
+                remaining_size=remaining,
+                is_close=False,
             )
             await asyncio.sleep(self.cfg.poll_interval_sec)
 
@@ -1022,17 +1109,17 @@ class PerpAutonomousBot:
         )
         if current_size <= 0 or current_side != is_long:
             raise RuntimeError(f"{sym}: entry did not produce the requested position")
-        await self.log_open(sym, is_long, entry_price or int(mark))
+        await self.log_open(sym, is_long, entry_price or mark)
 
-        # Hold for 20 seconds from confirmed full entry.
+        # Hold for the configured interval after the full entry is confirmed.
         hold_until = time.monotonic() + self.cfg.position_hold_sec
         while not self._stop.is_set() and time.monotonic() < hold_until:
             await asyncio.sleep(min(0.1, max(0.0, hold_until - time.monotonic())))
 
-        # Close the actual remaining position quantity. IOC partial fills are
-        # re-read and only the still-open quantity is submitted on the next pass.
+        # Close: same GTC + post_only=0 behaviour, with price/remaining quantity
+        # updated by modify_order until the position is confirmed flat.
         last_close_price = 0
-        while True:
+        while not self._stop.is_set():
             current_size, current_side, _ = await asyncio.to_thread(
                 self._read_position_for_sequence, sym
             )
@@ -1040,25 +1127,23 @@ class PerpAutonomousBot:
                 break
             if current_side != is_long:
                 raise RuntimeError(f"{sym}: position side changed during close")
-            close_is_buy = not is_long
+            close_is_long = not is_long
             last_close_price = await asyncio.to_thread(
-                self._taker_price_raw, sym, close_is_buy
+                self._taker_price_raw, sym, close_is_long
             )
-            await asyncio.to_thread(
-                self.client.perp_market.place_perp_order_ioc,
+            await self._maintain_sequence_limit(
+                sym=sym,
                 market_id=spec.market_id,
-                is_long=close_is_buy,
-                size=current_size,
-                price=last_close_price,
-                reduce_only=True,
+                is_long=close_is_long,
+                remaining_size=current_size,
+                is_close=True,
             )
             await asyncio.sleep(self.cfg.close_retry_interval_sec)
 
         if last_close_price:
             await self.log_close(sym, is_long, last_close_price)
 
-        # Aim for a 30-second pair slot, but never leave an open position just
-        # to meet the clock. Slow fills safely extend the slot.
+        # Aim for a 30-second pair slot; slow exchange fills can extend it.
         remaining_slot = self.cfg.cycle_interval_sec - (time.monotonic() - started)
         if remaining_slot > 0:
             await asyncio.sleep(remaining_slot)
