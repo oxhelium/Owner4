@@ -1032,7 +1032,7 @@ class PerpAutonomousBot:
         # Close the actual remaining position quantity. IOC partial fills are
         # re-read and only the still-open quantity is submitted on the next pass.
         last_close_price = 0
-        while not self._stop.is_set():
+        while True:
             current_size, current_side, _ = await asyncio.to_thread(
                 self._read_position_for_sequence, sym
             )
