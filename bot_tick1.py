@@ -473,56 +473,141 @@ class PerpAutonomousBot:
         return Decimal(cents) / Decimal(100)
 
     def _account_equity_usdc(self) -> Decimal:
-        """Return unified subaccount account equity in USDC from the portfolio API."""
-        response = self.api.v1.account.subaccount_portfolio(
-            address=self.cfg.subaccount,
+        """Calculate DeepX account equity from deposits, borrows and live perp PnL/funding.
+
+        DeepX portfolio summaries expose totalDepositsUsd / totalBorrowsUsd;
+        live perp position snapshots expose unrealizedPnl / fundingPayment.
+        These are USD values, not risk-adjusted totalCollateral.
+        """
+        address = self.cfg.subaccount
+        portfolio_response = self.api.v1.account.subaccount_portfolio(
+            address=address,
             include=["balances"],
-            assets=["USDC"],
             auto_borrow=False,
         )
-        data = response.get("data", response) if isinstance(response, dict) else None
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            data = data[0]
-        if not isinstance(data, dict):
-            raise RuntimeError("DeepX portfolio API returned no account-equity data")
 
-        def first_decimal(keys: tuple[str, ...]) -> Optional[Decimal]:
-            for key in keys:
-                value = data.get(key)
-                if value is not None and str(value).strip() != "":
-                    try:
-                        return Decimal(str(value))
-                    except Exception:
-                        raise RuntimeError(f"Invalid portfolio value for {key}: {value!r}")
+        def unwrap(value: Any) -> Any:
+            # REST responses may wrap the payload in data/result/portfolio.
+            current = value
+            for _ in range(4):
+                if not isinstance(current, dict):
+                    break
+                next_value = None
+                for key in ("data", "result", "portfolio", "account"):
+                    candidate = current.get(key)
+                    if isinstance(candidate, (dict, list)):
+                        next_value = candidate
+                        break
+                if next_value is None:
+                    break
+                current = next_value
+            return current
+
+        portfolio = unwrap(portfolio_response)
+        if isinstance(portfolio, list):
+            portfolio = next((x for x in portfolio if isinstance(x, dict)), None)
+        if not isinstance(portfolio, dict):
+            raise RuntimeError(
+                f"Unexpected DeepX portfolio response type: {type(portfolio).__name__}"
+            )
+
+        def find_decimal(obj: Any, keys: tuple[str, ...]) -> Optional[Decimal]:
+            if isinstance(obj, dict):
+                for key in keys:
+                    value = obj.get(key)
+                    if value is not None and str(value).strip() != "":
+                        try:
+                            return Decimal(str(value))
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"Invalid DeepX portfolio field {key}: {value!r}"
+                            ) from exc
+                for value in obj.values():
+                    found = find_decimal(value, keys)
+                    if found is not None:
+                        return found
+            elif isinstance(obj, list):
+                for item in obj:
+                    found = find_decimal(item, keys)
+                    if found is not None:
+                        return found
             return None
 
-        equity = first_decimal((
-            "accountEquityUsd", "accountEquity", "account_equity",
-            "netAccountValueUsd", "netAccountValue", "equityUsd",
-        ))
-        if equity is not None:
-            if equity <= 0:
-                raise RuntimeError(f"Subaccount account equity is not positive: {equity}")
-            return equity
+        deposits = find_decimal(
+            portfolio, ("totalDepositsUsd", "totalDeposits", "total_deposits_usd")
+        )
+        borrows = find_decimal(
+            portfolio, ("totalBorrowsUsd", "totalBorrows", "total_borrows_usd")
+        )
 
-        deposits = first_decimal(("totalDepositsUsd", "totalDeposits", "total_deposits_usd"))
-        borrows = first_decimal(("totalBorrowsUsd", "totalBorrows", "total_borrows_usd"))
-        pnl = first_decimal((
-            "unsettledPnlUsd", "unsettledPnl", "unrealizedPnlUsd",
-            "unrealizedPnl", "totalUnsettledPnlUsd",
-        ))
-        funding = first_decimal((
-            "unsettledFundingUsd", "unsettledFunding", "fundingPnlUsd",
-            "totalUnsettledFundingUsd",
-        ))
-        if deposits is None or borrows is None or pnl is None or funding is None:
+        # Prefer an explicit net account value if this API version supplies it.
+        explicit_equity = find_decimal(
+            portfolio,
+            ("netAccountValueUsd", "netAccountValue", "accountEquityUsd",
+             "accountEquity", "account_equity", "equityUsd"),
+        )
+        if explicit_equity is not None:
+            if explicit_equity <= 0:
+                raise RuntimeError(
+                    f"DeepX account equity is not positive: {explicit_equity}"
+                )
+            return explicit_equity
+
+        if deposits is None or borrows is None:
+            keys = list(portfolio.keys())
             raise RuntimeError(
-                "Portfolio response lacks explicit accountEquity or the complete "
-                "deposits/borrows/unsettled-PnL/funding fields; refusing guessed sizing"
+                "DeepX portfolio response is missing totalDepositsUsd or "
+                f"totalBorrowsUsd; received fields={keys}"
             )
-        equity = deposits - borrows + pnl + funding
+
+        positions_response = self.api.v1.account.subaccount_perp_positions(
+            address=address
+        )
+        positions = unwrap(positions_response)
+        if isinstance(positions, dict):
+            # Some API versions wrap the position array under a named collection.
+            for key in ("positions", "items", "results"):
+                if isinstance(positions.get(key), list):
+                    positions = positions[key]
+                    break
+        if positions is None:
+            positions = []
+        if not isinstance(positions, list):
+            raise RuntimeError(
+                f"Unexpected DeepX positions response type: {type(positions).__name__}"
+            )
+
+        unsettled_pnl = Decimal("0")
+        unsettled_funding = Decimal("0")
+        for position in positions:
+            if not isinstance(position, dict):
+                continue
+            pnl_value = position.get(
+                "unrealizedPnl",
+                position.get("unrealizedPnlUsd", position.get("unsettledPnl", "0")),
+            )
+            funding_value = position.get(
+                "fundingPayment",
+                position.get(
+                    "unsettledFundingUsd",
+                    position.get("unsettledFunding", "0"),
+                ),
+            )
+            try:
+                unsettled_pnl += Decimal(str(pnl_value or "0"))
+                unsettled_funding += Decimal(str(funding_value or "0"))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Invalid live position PnL/funding fields: {position!r}"
+                ) from exc
+
+        equity = deposits - borrows + unsettled_pnl + unsettled_funding
         if equity <= 0:
-            raise RuntimeError(f"Subaccount account equity is not positive: {equity}")
+            raise RuntimeError(
+                "Calculated DeepX account equity is not positive: "
+                f"deposits={deposits}, borrows={borrows}, "
+                f"unsettledPnl={unsettled_pnl}, funding={unsettled_funding}"
+            )
         return equity
 
     def _open_size_raw(
