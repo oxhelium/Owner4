@@ -1008,6 +1008,7 @@ class PerpAutonomousBot:
         market_id: int,
         is_long: bool,
         remaining_size: int,
+        total_quantity: int,
         is_close: bool,
     ) -> None:
         if remaining_size <= 0:
@@ -1051,7 +1052,10 @@ class PerpAutonomousBot:
                 order_id=order_id,
                 is_long=is_long,
                 price=int(price),
-                size=int(remaining_size),
+                # DeepX SDK interprets this as the NEW TOTAL quantity,
+                # including the already-filled part. It submits only
+                # total_quantity - size_filled as the replacement remainder.
+                new_total_quantity=int(total_quantity),
                 order_type=0,       # Limit GTC
                 post_only=0,        # Taker allowed
                 reduce_only=is_close,
@@ -1096,6 +1100,7 @@ class PerpAutonomousBot:
                 market_id=spec.market_id,
                 is_long=is_long,
                 remaining_size=remaining,
+                total_quantity=target_size,
                 is_close=False,
             )
             await asyncio.sleep(self.cfg.poll_interval_sec)
@@ -1115,6 +1120,7 @@ class PerpAutonomousBot:
         # Close: same GTC + post_only=0 behaviour, with price/remaining quantity
         # updated by modify_order until the position is confirmed flat.
         last_close_price = 0
+        close_total_size: Optional[int] = None
         while not self._stop.is_set():
             current_size, current_side, _ = await asyncio.to_thread(
                 self._read_position_for_sequence, sym
@@ -1124,6 +1130,11 @@ class PerpAutonomousBot:
             if current_side != is_long:
                 raise RuntimeError(f"{sym}: position side changed during close")
             close_is_long = not is_long
+            # Freeze the original close total once. On later partial fills,
+            # modify_order receives this total so the SDK subtracts its own
+            # already-filled amount and replaces only the exact remainder.
+            if close_total_size is None:
+                close_total_size = current_size
             last_close_price = await asyncio.to_thread(
                 self._taker_price_raw, sym, close_is_long
             )
@@ -1132,6 +1143,7 @@ class PerpAutonomousBot:
                 market_id=spec.market_id,
                 is_long=close_is_long,
                 remaining_size=current_size,
+                total_quantity=close_total_size,
                 is_close=True,
             )
             await asyncio.sleep(self.cfg.close_retry_interval_sec)
