@@ -1026,6 +1026,16 @@ class PerpAutonomousBot:
         raw = str(exc)
         return code in raw or code.replace("_", "") in raw
 
+    def _order_info_safe(self, order_id: int):
+        try:
+            return self.client.perp_market.order_info(
+                user=self.cfg.subaccount, order_id=int(order_id)
+            )
+        except Exception as exc:
+            if self._chain_code(exc, "22_13") or "OrderNotFound" in str(exc):
+                return None
+            raise
+
     async def _cancel_order_safe(self, market_id: int, order_id: int) -> bool:
         try:
             await asyncio.to_thread(self.client.perp_market.cancel_order,
@@ -1280,11 +1290,9 @@ class PerpAutonomousBot:
             kept_close_order = False
             for order in market_orders:
                 oid = int(getattr(order, "order_id"))
-                detail = await asyncio.to_thread(
-                    self.client.perp_market.order_info,
-                    user=self.cfg.subaccount,
-                    order_id=oid,
-                )
+                detail = await asyncio.to_thread(self._order_info_safe, oid)
+                if detail is None:
+                    continue
                 order_side = bool(getattr(detail, "is_long", False))
                 is_reduce = bool(getattr(detail, "reduce_only", False))
                 remain = int(getattr(detail, "size_remain", 0))
@@ -1340,11 +1348,7 @@ class PerpAutonomousBot:
             )
             for order in active:
                 if int(getattr(order, "market_id", -1)) == spec.market_id:
-                    await asyncio.to_thread(
-                        self.client.perp_market.cancel_order,
-                        market_id=spec.market_id,
-                        order_id=int(getattr(order, "order_id")),
-                    )
+                    await self._cancel_order_safe(spec.market_id, int(getattr(order, "order_id")))
             resume_index = (index + 1) % len(ORDER_SEQUENCE)
 
         # Pass 2: no pre-existing positions remain. Amend each orphan entry
@@ -1391,11 +1395,9 @@ class PerpAutonomousBot:
             amended_any = False
             for order in market_orders:
                 oid = int(getattr(order, "order_id"))
-                detail = await asyncio.to_thread(
-                    self.client.perp_market.order_info,
-                    user=self.cfg.subaccount,
-                    order_id=oid,
-                )
+                detail = await asyncio.to_thread(self._order_info_safe, oid)
+                if detail is None:
+                    continue
                 remain = int(getattr(detail, "size_remain", 0))
                 filled = int(getattr(detail, "size_filled", 0))
                 order_side = bool(getattr(detail, "is_long", False))
@@ -1442,11 +1444,7 @@ class PerpAutonomousBot:
                     )
                     for pending in active:
                         if int(getattr(pending, "market_id", -1)) == spec.market_id:
-                            await asyncio.to_thread(
-                                self.client.perp_market.cancel_order,
-                                market_id=spec.market_id,
-                                order_id=int(getattr(pending, "order_id")),
-                            )
+                            await self._cancel_order_safe(spec.market_id, int(getattr(pending, "order_id")))
                     close_side = not now_side
                     last_price = 0
                     while not self._stop.is_set():
@@ -1478,11 +1476,7 @@ class PerpAutonomousBot:
                     )
                     for pending in active:
                         if int(getattr(pending, "market_id", -1)) == spec.market_id:
-                            await asyncio.to_thread(
-                                self.client.perp_market.cancel_order,
-                                market_id=spec.market_id,
-                                order_id=int(getattr(pending, "order_id")),
-                            )
+                            await self._cancel_order_safe(spec.market_id, int(getattr(pending, "order_id")))
                     resume_index = index
 
         _save_cycle_index(resume_index)
