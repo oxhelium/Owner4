@@ -955,7 +955,7 @@ class PerpAutonomousBot:
                 await self.log_error("CONTROL", exc)
             await asyncio.sleep(1.0)
 
-    async def _read_position_for_sequence(self, sym: str):
+    def _read_position_for_sequence(self, sym: str):
         spec = self._get_spec(sym)
         positions = self.client.perp_market.user_perp_positions(
             user=self.cfg.subaccount, market_ids=[spec.market_id]
