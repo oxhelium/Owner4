@@ -1180,17 +1180,29 @@ class PerpAutonomousBot:
             await asyncio.sleep(remaining_slot)
 
     async def _recover_startup_state(self) -> int:
-        """Inspect every configured market and resume from live exchange state."""
-        self._emit_startup = True
+        """Close all pre-existing positions first, then reconcile orphan orders."""
         resume_index = 0
-        recovered_any = False
+        recovered_positions = False
+        recovered_orders: list[int] = []
 
-        for index, (sym, configured_side) in enumerate(ORDER_SEQUENCE):
+        # Pass 1: scan and close every existing position before touching
+        # standalone resting orders in any other market.
+        for index, (sym, _) in enumerate(ORDER_SEQUENCE):
             if self._stop.is_set():
                 break
             spec = await asyncio.to_thread(self._get_spec, sym)
-            current_size, current_side, entry_price = await asyncio.to_thread(
+            current_size, current_side, _ = await asyncio.to_thread(
                 self._read_position_for_sequence, sym
+            )
+            if current_size <= 0 or current_side is None:
+                continue
+
+            recovered_positions = True
+            close_side = not current_side
+            await self._emit(
+                f"{_now_str()} | Startup Recovery | {sym} | "
+                f"Existing position={current_size} | "
+                f"{'LONG' if current_side else 'SHORT'}"
             )
             active = await asyncio.to_thread(
                 self.client.perp_market.user_active_orders,
@@ -1200,45 +1212,105 @@ class PerpAutonomousBot:
                 o for o in active
                 if int(getattr(o, "market_id", -1)) == spec.market_id
             ]
-
-            if current_size > 0 and current_side is not None:
-                recovered_any = True
-                await self._emit(
-                    f"{_now_str()} | Startup Recovery | {sym} | "
-                    f"Existing position {current_size} | "
-                    f"{'LONG' if current_side else 'SHORT'}"
+            kept_close_order = False
+            for order in market_orders:
+                oid = int(getattr(order, "order_id"))
+                detail = await asyncio.to_thread(
+                    self.client.perp_market.order_info,
+                    user=self.cfg.subaccount,
+                    order_id=oid,
                 )
-                close_side = not current_side
-                # Keep a matching reduce-only close order; remove stale entry-side
-                # orders so they cannot reopen exposure after the position closes.
-                for order in market_orders:
-                    oid = int(getattr(order, "order_id"))
-                    detail = await asyncio.to_thread(
-                        self.client.perp_market.order_info,
-                        user=self.cfg.subaccount,
+                order_side = bool(getattr(detail, "is_long", False))
+                is_reduce = bool(getattr(detail, "reduce_only", False))
+                remain = int(getattr(detail, "size_remain", 0))
+                filled = int(getattr(detail, "size_filled", 0))
+                if order_side == close_side and is_reduce and remain > 0 and not kept_close_order:
+                    # Amend the existing close order to the exact live position
+                    # remainder (plus this order ID's fills, per SDK semantics).
+                    price = await asyncio.to_thread(
+                        self._taker_price_raw, sym, close_side
+                    )
+                    result = await asyncio.to_thread(
+                        self.client.perp_market.modify_order,
+                        market_id=spec.market_id,
+                        order_id=oid,
+                        is_long=close_side,
+                        price=int(price),
+                        new_total_quantity=int(current_size + filled),
+                        order_type=0,
+                        post_only=0,
+                        reduce_only=True,
+                    )
+                    new_id = self._extract_order_id(result, fallback=oid)
+                    await self._emit(
+                        f"{_now_str()} | Startup Modify Close | {sym} | "
+                        f"remaining={current_size}"
+                        + (f" | OrderID={new_id}" if new_id is not None else "")
+                    )
+                    kept_close_order = True
+                else:
+                    await asyncio.to_thread(
+                        self.client.perp_market.cancel_order,
+                        market_id=spec.market_id,
                         order_id=oid,
                     )
-                    order_side = bool(getattr(detail, "is_long", False))
-                    is_reduce = bool(getattr(detail, "reduce_only", False))
-                    if order_side != close_side or not is_reduce:
-                        await asyncio.to_thread(
-                            self.client.perp_market.cancel_order,
-                            market_id=spec.market_id,
-                            order_id=oid,
-                        )
 
-                last_price = 0
+            last_price = 0
+            while not self._stop.is_set():
+                current_size, current_side, _ = await asyncio.to_thread(
+                    self._read_position_for_sequence, sym
+                )
+                if current_size <= 0:
+                    break
+                if current_side != bool(not close_side):
+                    raise RuntimeError(f"{sym}: side changed during startup recovery")
+                last_price = await asyncio.to_thread(
+                    self._taker_price_raw, sym, close_side
+                )
+                await self._maintain_sequence_limit(
+                    sym=sym,
+                    market_id=spec.market_id,
+                    is_long=close_side,
+                    remaining_size=current_size,
+                    is_close=True,
+                )
+                await asyncio.sleep(self.cfg.close_retry_interval_sec)
+            if last_price:
+                await self.log_close(sym, bool(not close_side), last_price)
+
+            # Remove any stale residual reduce-only order after flat confirmation.
+            active = await asyncio.to_thread(
+                self.client.perp_market.user_active_orders,
+                user=self.cfg.subaccount,
+            )
+            for order in active:
+                if int(getattr(order, "market_id", -1)) == spec.market_id:
+                    await asyncio.to_thread(
+                        self.client.perp_market.cancel_order,
+                        market_id=spec.market_id,
+                        order_id=int(getattr(order, "order_id")),
+                    )
+            resume_index = (index + 1) % len(ORDER_SEQUENCE)
+
+        # Pass 2: no pre-existing positions remain. Amend each orphan entry
+        # order once at the live marketable price, then cancel only its remainder.
+        for index, (sym, _) in enumerate(ORDER_SEQUENCE):
+            if self._stop.is_set():
+                break
+            spec = await asyncio.to_thread(self._get_spec, sym)
+            current_size, current_side, _ = await asyncio.to_thread(
+                self._read_position_for_sequence, sym
+            )
+            if current_size > 0:
+                # A fill may have arrived during the first pass; leave it for
+                # the same exact-quantity recovery close path below.
+                close_side = not bool(current_side)
                 while not self._stop.is_set():
                     current_size, current_side, _ = await asyncio.to_thread(
                         self._read_position_for_sequence, sym
                     )
                     if current_size <= 0:
                         break
-                    if current_side != bool(not close_side):
-                        raise RuntimeError(f"{sym}: side changed during startup recovery")
-                    last_price = await asyncio.to_thread(
-                        self._taker_price_raw, sym, close_side
-                    )
                     await self._maintain_sequence_limit(
                         sym=sym,
                         market_id=spec.market_id,
@@ -1247,13 +1319,21 @@ class PerpAutonomousBot:
                         is_close=True,
                     )
                     await asyncio.sleep(self.cfg.close_retry_interval_sec)
-                if last_price:
-                    await self.log_close(sym, bool(not close_side), last_price)
                 resume_index = (index + 1) % len(ORDER_SEQUENCE)
                 continue
 
-            # No live position: any orphan entry order is amended once at the
-            # current marketable price, then any unfilled remainder is cancelled.
+            active = await asyncio.to_thread(
+                self.client.perp_market.user_active_orders,
+                user=self.cfg.subaccount,
+            )
+            market_orders = [
+                o for o in active
+                if int(getattr(o, "market_id", -1)) == spec.market_id
+            ]
+            if not market_orders:
+                continue
+
+            amended_any = False
             for order in market_orders:
                 oid = int(getattr(order, "order_id"))
                 detail = await asyncio.to_thread(
@@ -1274,7 +1354,6 @@ class PerpAutonomousBot:
                         order_id=oid,
                     )
                     continue
-                recovered_any = True
                 price = await asyncio.to_thread(
                     self._taker_price_raw, sym, order_side
                 )
@@ -1290,23 +1369,27 @@ class PerpAutonomousBot:
                     reduce_only=False,
                 )
                 new_id = self._extract_order_id(result, fallback=oid)
+                amended_any = True
                 await self._emit(
                     f"{_now_str()} | Startup Modify | {sym} | "
                     f"{'LONG' if order_side else 'SHORT'} | {price}"
                     + (f" | OrderID={new_id}" if new_id is not None else "")
                 )
+
+            if amended_any:
+                recovered_orders.append(index)
                 await asyncio.sleep(self.cfg.poll_interval_sec)
                 now_size, now_side, _ = await asyncio.to_thread(
                     self._read_position_for_sequence, sym
                 )
                 if now_size > 0 and now_side is not None:
-                    # A recovered partial entry is not topped up: cancel its
-                    # unfilled balance and close exactly what actually filled.
-                    refreshed = await asyncio.to_thread(
+                    # The startup order partially/fully filled. Cancel only
+                    # remaining entry orders, then close exactly the live position.
+                    active = await asyncio.to_thread(
                         self.client.perp_market.user_active_orders,
                         user=self.cfg.subaccount,
                     )
-                    for pending in refreshed:
+                    for pending in active:
                         if int(getattr(pending, "market_id", -1)) == spec.market_id:
                             await asyncio.to_thread(
                                 self.client.perp_market.cancel_order,
@@ -1314,12 +1397,16 @@ class PerpAutonomousBot:
                                 order_id=int(getattr(pending, "order_id")),
                             )
                     close_side = not now_side
+                    last_price = 0
                     while not self._stop.is_set():
                         now_size, now_side, _ = await asyncio.to_thread(
                             self._read_position_for_sequence, sym
                         )
                         if now_size <= 0:
                             break
+                        last_price = await asyncio.to_thread(
+                            self._taker_price_raw, sym, close_side
+                        )
                         await self._maintain_sequence_limit(
                             sym=sym,
                             market_id=spec.market_id,
@@ -1328,24 +1415,26 @@ class PerpAutonomousBot:
                             is_close=True,
                         )
                         await asyncio.sleep(self.cfg.close_retry_interval_sec)
+                    if last_price:
+                        await self.log_close(sym, bool(not close_side), last_price)
                     resume_index = (index + 1) % len(ORDER_SEQUENCE)
-                    break
-                # If still resting, cancel only the unfilled remainder after
-                # the required startup amendment.
-                refreshed = await asyncio.to_thread(
-                    self.client.perp_market.user_active_orders,
-                    user=self.cfg.subaccount,
-                )
-                for pending in refreshed:
-                    if int(getattr(pending, "market_id", -1)) == spec.market_id:
-                        await asyncio.to_thread(
-                            self.client.perp_market.cancel_order,
-                            market_id=spec.market_id,
-                            order_id=int(getattr(pending, "order_id")),
-                        )
-                resume_index = (index + 1) % len(ORDER_SEQUENCE)
+                else:
+                    # No fill: the required one-time amendment is complete;
+                    # cancel all remaining quantities and retry this same coin.
+                    active = await asyncio.to_thread(
+                        self.client.perp_market.user_active_orders,
+                        user=self.cfg.subaccount,
+                    )
+                    for pending in active:
+                        if int(getattr(pending, "market_id", -1)) == spec.market_id:
+                            await asyncio.to_thread(
+                                self.client.perp_market.cancel_order,
+                                market_id=spec.market_id,
+                                order_id=int(getattr(pending, "order_id")),
+                            )
+                    resume_index = index
 
-        if recovered_any:
+        if recovered_positions or recovered_orders:
             await self._emit(
                 f"{_now_str()} | Startup Recovery Complete | "
                 f"Next={ORDER_SEQUENCE[resume_index][0]}"
