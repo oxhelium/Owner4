@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple
 
 
-DEFAULT_SYMBOLS: tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE")
-
-SUPPORTED_SYMBOLS: Set[str] = {
-    "BTC", "ETH", "SOL", "HYPE"
-}
+ORDER_SEQUENCE: tuple[tuple[str, bool], ...] = (
+    ("BTC", True), ("ETH", False), ("SOL", True), ("DOGE", False),
+    ("HYPE", True), ("ZEC", False), ("SUI", True), ("GOLD", False),
+)
+DEFAULT_SYMBOLS: tuple[str, ...] = tuple(sym for sym, _ in ORDER_SEQUENCE)
+SUPPORTED_SYMBOLS: Set[str] = set(DEFAULT_SYMBOLS)
 
 MARKET_ID_MAP: Dict[str, int] = {
     "BTC": 2,
@@ -164,7 +165,8 @@ class BotConfig:
 
     min_notional_usdc: Decimal = Decimal("2000")
     max_notional_usdc: Decimal = Decimal("3000")
-    cycle_interval_sec: float = 15.0
+    cycle_interval_sec: float = 30.0
+    position_hold_sec: float = 20.0
 
     default_is_long: bool = True
 
@@ -455,35 +457,44 @@ class PerpAutonomousBot:
         mark_price_raw: int,
         sym: str,
     ) -> int:
+        """Use the subaccount's entire currently free perp collateral.
 
+        DeepX leverage values are scaled by 1,000 (e.g. 10x = 10,000).
+        The free-deposit amount and mark price are both quote-token base units.
+        """
         spec = self._get_spec(sym)
+        if int(mark_price_raw) <= 0:
+            raise ValueError(f"{sym}: invalid mark price")
 
-        mark_dec = from_quote_unit(
-            mark_price_raw,
-            self.cfg.quote_decimals,
+        perp = self.client.perp_market
+        free_raw = int(perp.free_deposit_for(account=self.cfg.subaccount))
+        leverage_scaled = int(
+            perp.effective_leverage_for(
+                market_id=spec.market_id,
+                subaccount=self.cfg.subaccount,
+            )
         )
+        if free_raw <= 0:
+            raise ValueError("Subaccount has no free perpetual collateral")
+        if leverage_scaled <= 0:
+            raise ValueError(f"{sym}: effective leverage is zero")
 
-        if mark_dec <= 0:
-            return spec.min_order_size_raw
-
-        notional = self._random_entry_notional()
-
-        b_scale = Decimal(10) ** -spec.base_decimals
-
-        base_qty = (
-            notional / mark_dec
-        ).quantize(
-            b_scale,
-            rounding=ROUND_DOWN,
+        # Notional = free collateral x effective leverage. No fixed notional cap.
+        numerator = (
+            Decimal(free_raw)
+            * Decimal(leverage_scaled)
+            * (Decimal(10) ** spec.base_decimals)
         )
-
-        return self._snap_size_raw(
-            to_base_unit(
-                base_qty,
-                spec.base_decimals,
-            ),
-            spec,
-        )
+        denominator = Decimal(1000) * Decimal(int(mark_price_raw))
+        raw_qty = int((numerator / denominator).to_integral_value(rounding=ROUND_DOWN))
+        step = max(1, spec.step_size_raw)
+        raw_qty = (raw_qty // step) * step
+        if raw_qty < spec.min_order_size_raw:
+            raise ValueError(
+                f"{sym}: full-collateral size is below market minimum "
+                f"({raw_qty} < {spec.min_order_size_raw})"
+            )
+        return raw_qty
 
     @staticmethod
     def _extract_order_id(
@@ -805,38 +816,15 @@ class PerpAutonomousBot:
             )
 
     async def _enable_locked(self, sym: str) -> None:
-
         self._enabled.add(sym)
-
-        self._open_side_map.setdefault(sym, bool(random.getrandbits(1)))
-
-        await asyncio.to_thread(
-            self._get_spec,
-            sym,
-        )
-
-        self._tasks[sym] = asyncio.create_task(
-            self._symbol_loop(sym),
-            name=f"perp-{sym}",
-        )
+        side = dict(ORDER_SEQUENCE).get(sym)
+        if side is not None:
+            self._open_side_map[sym] = side
+        await asyncio.to_thread(self._get_spec, sym)
 
     async def _disable_locked(self, sym: str) -> None:
-
         self._enabled.discard(sym)
-
         self._tracked.pop(sym, None)
-
-        task = self._tasks.pop(sym, None)
-
-        if task is not None and not task.done():
-
-            task.cancel()
-
-            try:
-                await task
-
-            except asyncio.CancelledError:
-                pass
 
     async def enable_symbols(
         self,
@@ -967,6 +955,136 @@ class PerpAutonomousBot:
                 await self.log_error("CONTROL", exc)
             await asyncio.sleep(1.0)
 
+    async def _read_position_for_sequence(self, sym: str):
+        spec = self._get_spec(sym)
+        positions = self.client.perp_market.user_perp_positions(
+            user=self.cfg.subaccount, market_ids=[spec.market_id]
+        )
+        for p in positions:
+            amount = int(getattr(p, "base_asset_amount", 0))
+            if amount:
+                side_attr = getattr(p, "is_long", None)
+                is_long = bool(side_attr) if side_attr is not None else amount > 0
+                return abs(amount), is_long, int(getattr(p, "entry_price", 0) or 0)
+        return 0, None, 0
+
+    def _taker_price_raw(self, sym: str, is_buy: bool) -> int:
+        spec = self._get_spec(sym)
+        mark = int(self.client.perp_market.mark_price_for(market_id=spec.market_id))
+        bid, ask = self._fetch_orderbook_ticks(spec.market_id, mark)
+        # IOC buy crosses the ask; IOC sell crosses the bid.
+        raw = ask if is_buy else bid
+        tick = max(1, spec.tick_size_raw)
+        if is_buy:
+            return max(tick, ((int(raw) + tick - 1) // tick) * tick)
+        return max(tick, (int(raw) // tick) * tick)
+
+    async def _trade_sequence_pair(self, sym: str, is_long: bool) -> None:
+        started = time.monotonic()
+        spec = await asyncio.to_thread(self._get_spec, sym)
+        mark = await asyncio.to_thread(
+            self.client.perp_market.mark_price_for, market_id=spec.market_id
+        )
+        target_size = await asyncio.to_thread(self._open_size_raw, int(mark), sym)
+        await self._emit(
+            f"{_now_str()} | Cycle | {sym} | {'LONG' if is_long else 'SHORT'} "
+            f"| Full free collateral size={target_size}"
+        )
+
+        # Complete entry: IOC remainder is re-quoted and resubmitted from the
+        # observed position size. Never submit the already-filled quantity again.
+        while not self._stop.is_set():
+            current_size, current_side, _ = await asyncio.to_thread(
+                self._read_position_for_sequence, sym
+            )
+            if current_size >= target_size and current_side == is_long:
+                break
+            if current_size and current_side != is_long:
+                raise RuntimeError(
+                    f"{sym}: existing opposite-side position detected; refusing to add risk"
+                )
+            remaining = max(0, target_size - current_size)
+            if remaining <= 0:
+                break
+            price = await asyncio.to_thread(self._taker_price_raw, sym, is_long)
+            await asyncio.to_thread(
+                self.client.perp_market.place_perp_order_ioc,
+                market_id=spec.market_id,
+                is_long=is_long,
+                size=remaining,
+                price=price,
+                reduce_only=False,
+            )
+            await asyncio.sleep(self.cfg.poll_interval_sec)
+
+        current_size, current_side, entry_price = await asyncio.to_thread(
+            self._read_position_for_sequence, sym
+        )
+        if current_size <= 0 or current_side != is_long:
+            raise RuntimeError(f"{sym}: entry did not produce the requested position")
+        await self.log_open(sym, is_long, entry_price or int(mark))
+
+        # Hold for 20 seconds from confirmed full entry.
+        hold_until = time.monotonic() + self.cfg.position_hold_sec
+        while not self._stop.is_set() and time.monotonic() < hold_until:
+            await asyncio.sleep(min(0.1, max(0.0, hold_until - time.monotonic())))
+
+        # Close the actual remaining position quantity. IOC partial fills are
+        # re-read and only the still-open quantity is submitted on the next pass.
+        last_close_price = 0
+        while not self._stop.is_set():
+            current_size, current_side, _ = await asyncio.to_thread(
+                self._read_position_for_sequence, sym
+            )
+            if current_size <= 0:
+                break
+            if current_side != is_long:
+                raise RuntimeError(f"{sym}: position side changed during close")
+            close_is_buy = not is_long
+            last_close_price = await asyncio.to_thread(
+                self._taker_price_raw, sym, close_is_buy
+            )
+            await asyncio.to_thread(
+                self.client.perp_market.place_perp_order_ioc,
+                market_id=spec.market_id,
+                is_long=close_is_buy,
+                size=current_size,
+                price=last_close_price,
+                reduce_only=True,
+            )
+            await asyncio.sleep(self.cfg.close_retry_interval_sec)
+
+        if last_close_price:
+            await self.log_close(sym, is_long, last_close_price)
+
+        # Aim for a 30-second pair slot, but never leave an open position just
+        # to meet the clock. Slow fills safely extend the slot.
+        remaining_slot = self.cfg.cycle_interval_sec - (time.monotonic() - started)
+        if remaining_slot > 0:
+            await asyncio.sleep(remaining_slot)
+
+    async def sequential_trading_loop(self) -> None:
+        while not self._stop.is_set():
+            progressed = False
+            for sym, side in ORDER_SEQUENCE:
+                if self._stop.is_set():
+                    break
+                if sym not in self._enabled:
+                    continue
+                progressed = True
+                try:
+                    await self._trade_sequence_pair(sym, side)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self.log_error(sym, exc)
+                    # Do not let an error create parallel trades. Retry this
+                    # same pair after a short pause before moving on.
+                    await asyncio.sleep(1.0)
+                    break
+            if not progressed:
+                await asyncio.sleep(0.5)
+
     async def terminal_loop(self) -> None:
 
         print(
@@ -1041,28 +1159,29 @@ class PerpAutonomousBot:
     ) -> None:
 
         try:
-
             if initial_symbols:
                 await self.set_symbols(initial_symbols)
 
             control_task = asyncio.create_task(
                 self.web_control_loop(), name="web-pair-control"
             )
+            trading_task = asyncio.create_task(
+                self.sequential_trading_loop(), name="sequential-trading"
+            )
             try:
                 await self.terminal_loop()
             finally:
-                control_task.cancel()
-                try:
-                    await control_task
-                except asyncio.CancelledError:
-                    pass
-
+                self._stop.set()
+                for task in (control_task, trading_task):
+                    task.cancel()
+                for task in (control_task, trading_task):
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
         finally:
-
             self._stop.set()
-
             await self.set_symbols([])
-
             self.client.close()
 
 
