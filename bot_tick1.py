@@ -244,6 +244,9 @@ class PerpAutonomousBot:
             net=cfg.net,
             wait_for_finalized=False,
         )
+        # Read unified-account equity (not only free perp collateral) for sizing.
+        api_module = importlib.import_module("deepx_sdk.api")
+        self.api = api_module.ApiClient(net=cfg.net)
 
         self._specs: Dict[str, MarketSpecCache] = {}
         self._enabled: Set[str] = set()
@@ -469,6 +472,59 @@ class PerpAutonomousBot:
         cents = random.randint(low, high)
         return Decimal(cents) / Decimal(100)
 
+    def _account_equity_usdc(self) -> Decimal:
+        """Return unified subaccount account equity in USDC from the portfolio API."""
+        response = self.api.v1.account.subaccount_portfolio(
+            address=self.cfg.subaccount,
+            include=["balances"],
+            assets=["USDC"],
+            auto_borrow=False,
+        )
+        data = response.get("data", response) if isinstance(response, dict) else None
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            data = data[0]
+        if not isinstance(data, dict):
+            raise RuntimeError("DeepX portfolio API returned no account-equity data")
+
+        def first_decimal(keys: tuple[str, ...]) -> Optional[Decimal]:
+            for key in keys:
+                value = data.get(key)
+                if value is not None and str(value).strip() != "":
+                    try:
+                        return Decimal(str(value))
+                    except Exception:
+                        raise RuntimeError(f"Invalid portfolio value for {key}: {value!r}")
+            return None
+
+        equity = first_decimal((
+            "accountEquityUsd", "accountEquity", "account_equity",
+            "netAccountValueUsd", "netAccountValue", "equityUsd",
+        ))
+        if equity is not None:
+            if equity <= 0:
+                raise RuntimeError(f"Subaccount account equity is not positive: {equity}")
+            return equity
+
+        deposits = first_decimal(("totalDepositsUsd", "totalDeposits", "total_deposits_usd"))
+        borrows = first_decimal(("totalBorrowsUsd", "totalBorrows", "total_borrows_usd"))
+        pnl = first_decimal((
+            "unsettledPnlUsd", "unsettledPnl", "unrealizedPnlUsd",
+            "unrealizedPnl", "totalUnsettledPnlUsd",
+        ))
+        funding = first_decimal((
+            "unsettledFundingUsd", "unsettledFunding", "fundingPnlUsd",
+            "totalUnsettledFundingUsd",
+        ))
+        if deposits is None or borrows is None or pnl is None or funding is None:
+            raise RuntimeError(
+                "Portfolio response lacks explicit accountEquity or the complete "
+                "deposits/borrows/unsettled-PnL/funding fields; refusing guessed sizing"
+            )
+        equity = deposits - borrows + pnl + funding
+        if equity <= 0:
+            raise RuntimeError(f"Subaccount account equity is not positive: {equity}")
+        return equity
+
     def _open_size_raw(
         self,
         mark_price_raw: int,
@@ -484,24 +540,28 @@ class PerpAutonomousBot:
             raise ValueError(f"{sym}: invalid mark price")
 
         perp = self.client.perp_market
-        free_raw = int(perp.free_deposit_for(account=self.cfg.subaccount))
+        equity_usdc = self._account_equity_usdc()
+        equity_raw = int(
+            (equity_usdc * (Decimal(10) ** self.cfg.quote_decimals))
+            .to_integral_value(rounding=ROUND_DOWN)
+        )
         leverage_scaled = int(
             perp.effective_leverage_for(
                 market_id=spec.market_id,
                 subaccount=self.cfg.subaccount,
             )
         )
-        if free_raw <= 0:
-            raise ValueError("Subaccount has no free perpetual collateral")
+        if equity_raw <= 0:
+            raise ValueError("Subaccount total account equity is not positive")
         if leverage_scaled <= 0:
             raise ValueError(f"{sym}: effective leverage is zero")
 
-        # Notional = free collateral x effective leverage. No fixed notional cap.
-        # Use exactly 95% of currently free perp collateral as the
-        # margin budget, then apply only DeepX's effective (account/market
-        # capped) leverage. Keep 5% uncommitted as a margin/fee buffer.
+        # Initial entry target = exactly 95% of total unified-account equity
+        # as the margin budget, multiplied by DeepX's effective leverage.
+        # Exchange risk limits can still reject an order; never silently
+        # substitute a smaller percentage of the requested account equity.
         numerator = (
-            Decimal(free_raw)
+            Decimal(equity_raw)
             * Decimal("0.95")
             * Decimal(leverage_scaled)
             * (Decimal(10) ** spec.base_decimals)
@@ -1159,7 +1219,7 @@ class PerpAutonomousBot:
         target_size = await asyncio.to_thread(self._open_size_raw, mark, sym)
         await self._emit(
             f"{_now_str()} | Cycle | {sym} | {'LONG' if is_long else 'SHORT'} "
-            f"| Full free collateral size={target_size}"
+            f"| 95% total account equity size={target_size}"
         )
 
         # Entry: allow one price-drift modification only. If price moves away
@@ -1193,10 +1253,10 @@ class PerpAutonomousBot:
                 entry_abandoned = True
                 break
             elif action == "cap":
-                target_size = int(target_size * 0.80)
-                if target_size <= 0:
-                    raise RuntimeError(f"{sym}: leverage cap leaves no valid entry size")
-                await self._emit(f"{_now_str()} | Entry Resize | {sym} | retry_size={target_size}")
+                raise RuntimeError(
+                    f"{sym}: DeepX rejected the exact 95% total-equity entry size "
+                    "under its live leverage/margin cap; refusing to silently resize"
+                )
             await asyncio.sleep(self.cfg.poll_interval_sec)
 
         current_size, current_side, entry_price = await asyncio.to_thread(
