@@ -36,6 +36,23 @@ MARKET_ID_MAP: Dict[str, int] = {
 }
 
 PAIR_CONTROL_FILE = Path(__file__).resolve().parent / "pair-control.json"
+CYCLE_STATE_FILE = Path(__file__).resolve().parent / "cycle-state.json"
+
+
+def _load_cycle_index() -> int:
+    try:
+        data = json.loads(CYCLE_STATE_FILE.read_text(encoding="utf-8"))
+        index = int(data.get("next_index", 0)) if isinstance(data, dict) else 0
+        return index % len(ORDER_SEQUENCE)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return 0
+
+
+def _save_cycle_index(index: int) -> None:
+    tmp = CYCLE_STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"next_index": int(index) % len(ORDER_SEQUENCE)}), encoding="utf-8")
+    os.replace(tmp, CYCLE_STATE_FILE)
+
 
 
 def _now_str() -> str:
@@ -1181,7 +1198,9 @@ class PerpAutonomousBot:
 
     async def _recover_startup_state(self) -> int:
         """Close all pre-existing positions first, then reconcile orphan orders."""
-        resume_index = 0
+        # Preserve the next symbol across worker restarts; recovered live state
+        # below takes precedence and updates this cursor.
+        resume_index = _load_cycle_index()
         recovered_positions = False
         recovered_orders: list[int] = []
 
@@ -1434,6 +1453,8 @@ class PerpAutonomousBot:
                             )
                     resume_index = index
 
+        _save_cycle_index(resume_index)
+
         if recovered_positions or recovered_orders:
             await self._emit(
                 f"{_now_str()} | Startup Recovery Complete | "
@@ -1453,10 +1474,16 @@ class PerpAutonomousBot:
             if sym not in self._enabled:
                 await asyncio.sleep(0.25)
                 index = (index + 1) % len(ORDER_SEQUENCE)
+                _save_cycle_index(index)
                 continue
             try:
                 await self._trade_sequence_pair(sym, side)
                 index = (index + 1) % len(ORDER_SEQUENCE)
+                _save_cycle_index(index)
+                await self._emit(
+                    f"{_now_str()} | Cycle Advance | {sym} complete | "
+                    f"Next={ORDER_SEQUENCE[index][0]}"
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
