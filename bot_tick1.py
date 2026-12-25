@@ -1002,10 +1002,12 @@ class PerpAutonomousBot:
             if int(getattr(order, "market_id", -1)) != spec.market_id:
                 continue
             order_id = int(getattr(order, "order_id"))
-            detail = self.client.perp_market.order_info(
-                user=self.cfg.subaccount,
-                order_id=order_id,
-            )
+            try:
+                detail = self.client.perp_market.order_info(user=self.cfg.subaccount, order_id=order_id)
+            except Exception as exc:
+                if self._chain_code(exc, "22_13") or "OrderNotFound" in str(exc):
+                    continue
+                raise
             if (
                 bool(getattr(detail, "is_long", False)) == bool(is_long)
                 and int(getattr(detail, "order_type", -1)) == 0
@@ -1018,6 +1020,42 @@ class PerpAutonomousBot:
                     int(getattr(detail, "size_filled", 0)),
                 )
         return None
+
+    @staticmethod
+    def _chain_code(exc: Exception, code: str) -> bool:
+        raw = str(exc)
+        return code in raw or code.replace("_", "") in raw
+
+    async def _cancel_order_safe(self, market_id: int, order_id: int) -> bool:
+        try:
+            await asyncio.to_thread(self.client.perp_market.cancel_order,
+                                    market_id=int(market_id), order_id=int(order_id))
+            return True
+        except Exception as exc:
+            if self._chain_code(exc, "22_13") or "OrderNotFound" in str(exc):
+                return False
+            raise
+
+    async def _modify_order_safe(self, *, sym: str, market_id: int, order_id: int,
+                                 is_long: bool, price: int, new_total_quantity: int,
+                                 reduce_only: bool):
+        try:
+            return await asyncio.to_thread(
+                self.client.perp_market.modify_order,
+                market_id=int(market_id), order_id=int(order_id),
+                is_long=bool(is_long), price=int(price),
+                new_total_quantity=int(new_total_quantity),
+                order_type=0, post_only=0, reduce_only=bool(reduce_only),
+            )
+        except Exception as exc:
+            if self._chain_code(exc, "22_13") or "OrderNotFound" in str(exc):
+                await self._emit(f"{_now_str()} | Order Gone | {sym} | OrderID={order_id}; refresh state")
+                return None
+            if reduce_only and (self._chain_code(exc, "22_42") or "InvalidReduceOnlySize" in str(exc)):
+                await self._cancel_order_safe(market_id, order_id)
+                await self._emit(f"{_now_str()} | Close Resync | {sym} | stale reduce-only size; reread position")
+                return None
+            raise
 
     async def _maintain_sequence_limit(
         self,
@@ -1042,16 +1080,20 @@ class PerpAutonomousBot:
         )
 
         if existing is None:
-            result = await asyncio.to_thread(
-                self.client.perp_market.place_perp_order,
-                market_id=market_id,
-                is_long=is_long,
-                size=int(remaining_size),
-                price=int(price),
-                order_type=0,       # Limit GTC
-                post_only=0,        # Taker allowed
-                reduce_only=is_close,
-            )
+            try:
+                result = await asyncio.to_thread(
+                    self.client.perp_market.place_perp_order,
+                    market_id=market_id, is_long=is_long, size=int(remaining_size),
+                    price=int(price), order_type=0, post_only=0, reduce_only=is_close,
+                )
+            except Exception as exc:
+                if is_close and (self._chain_code(exc, "22_42") or "InvalidReduceOnlySize" in str(exc)):
+                    await self._emit(f"{_now_str()} | Close Resync | {sym} | position changed before submit")
+                    return "resync"
+                if not is_close and (self._chain_code(exc, "22_70") or "LeverageCapExceeded" in str(exc)):
+                    await self._emit(f"{_now_str()} | Size Rejected | {sym} | leverage cap; reduce entry size")
+                    return "cap"
+                raise
             order_id = self._extract_order_id(result)
             await self._emit(
                 f"{_now_str()} | Submit | {sym} | "
@@ -1067,28 +1109,21 @@ class PerpAutonomousBot:
         # currently-unfilled position/order remainder.
         if old_price != price:
             if not allow_modify:
-                await asyncio.to_thread(
-                    self.client.perp_market.cancel_order,
-                    market_id=market_id,
-                    order_id=int(order_id),
-                )
+                await self._cancel_order_safe(market_id, int(order_id))
                 await self._emit(
                     f"{_now_str()} | Cancel Remainder | {sym} | "
                     f"{'Close' if is_close else 'Open'} | remaining={old_remaining}"
                 )
                 return "cancelled"
 
-            result = await asyncio.to_thread(
-                self.client.perp_market.modify_order,
-                market_id=market_id,
-                order_id=order_id,
-                is_long=is_long,
-                price=int(price),
+            result = await self._modify_order_safe(
+                sym=sym, market_id=market_id, order_id=order_id,
+                is_long=is_long, price=int(price),
                 new_total_quantity=int(remaining_size + old_filled),
-                order_type=0,       # Limit GTC
-                post_only=0,        # Taker allowed
                 reduce_only=is_close,
             )
+            if result is None:
+                return "resync"
             new_id = self._extract_order_id(result, fallback=order_id)
             await self._emit(
                 f"{_now_str()} | Modify | {sym} | "
@@ -1142,6 +1177,11 @@ class PerpAutonomousBot:
             elif action == "cancelled":
                 entry_abandoned = True
                 break
+            elif action == "cap":
+                target_size = int(target_size * 0.80)
+                if target_size <= 0:
+                    raise RuntimeError(f"{sym}: leverage cap leaves no valid entry size")
+                await self._emit(f"{_now_str()} | Entry Resize | {sym} | retry_size={target_size}")
             await asyncio.sleep(self.cfg.poll_interval_sec)
 
         current_size, current_side, entry_price = await asyncio.to_thread(
@@ -1149,7 +1189,8 @@ class PerpAutonomousBot:
         )
         if current_size <= 0 or current_side != is_long:
             if entry_abandoned:
-                raise RuntimeError(f"{sym}: entry remainder cancelled; no filled position to close")
+                await self._emit(f"{_now_str()} | Entry Skipped | {sym} | no fill after one modify; moving to next symbol")
+                return
             raise RuntimeError(f"{sym}: entry did not produce the requested position")
         await self.log_open(sym, is_long, entry_price or mark)
 
@@ -1249,16 +1290,10 @@ class PerpAutonomousBot:
                     price = await asyncio.to_thread(
                         self._taker_price_raw, sym, close_side
                     )
-                    result = await asyncio.to_thread(
-                        self.client.perp_market.modify_order,
-                        market_id=spec.market_id,
-                        order_id=oid,
-                        is_long=close_side,
-                        price=int(price),
-                        new_total_quantity=int(current_size + filled),
-                        order_type=0,
-                        post_only=0,
-                        reduce_only=True,
+                    result = await self._modify_order_safe(
+                        sym=sym, market_id=spec.market_id, order_id=oid,
+                        is_long=close_side, price=int(price),
+                        new_total_quantity=int(current_size + filled), reduce_only=True,
                     )
                     new_id = self._extract_order_id(result, fallback=oid)
                     await self._emit(
@@ -1268,11 +1303,7 @@ class PerpAutonomousBot:
                     )
                     kept_close_order = True
                 else:
-                    await asyncio.to_thread(
-                        self.client.perp_market.cancel_order,
-                        market_id=spec.market_id,
-                        order_id=oid,
-                    )
+                    await self._cancel_order_safe(spec.market_id, oid)
 
             last_price = 0
             while not self._stop.is_set():
@@ -1376,17 +1407,13 @@ class PerpAutonomousBot:
                 price = await asyncio.to_thread(
                     self._taker_price_raw, sym, order_side
                 )
-                result = await asyncio.to_thread(
-                    self.client.perp_market.modify_order,
-                    market_id=spec.market_id,
-                    order_id=oid,
-                    is_long=order_side,
-                    price=int(price),
-                    new_total_quantity=int(remain + filled),
-                    order_type=0,
-                    post_only=0,
-                    reduce_only=False,
+                result = await self._modify_order_safe(
+                    sym=sym, market_id=spec.market_id, order_id=oid,
+                    is_long=order_side, price=int(price),
+                    new_total_quantity=int(remain + filled), reduce_only=False,
                 )
+                if result is None:
+                    continue
                 new_id = self._extract_order_id(result, fallback=oid)
                 amended_any = True
                 await self._emit(
