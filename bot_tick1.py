@@ -1055,6 +1055,9 @@ class PerpAutonomousBot:
                 await self._cancel_order_safe(market_id, order_id)
                 await self._emit(f"{_now_str()} | Close Resync | {sym} | stale reduce-only size; reread position")
                 return None
+            if not reduce_only and (self._chain_code(exc, "22_70") or "LeverageCapExceeded" in str(exc)):
+                await self._emit(f"{_now_str()} | Size Rejected | {sym} | leverage cap during modify; shrink target")
+                return "CAP"
             raise
 
     async def _maintain_sequence_limit(
@@ -1122,6 +1125,8 @@ class PerpAutonomousBot:
                 new_total_quantity=int(remaining_size + old_filled),
                 reduce_only=is_close,
             )
+            if result == "CAP":
+                return "cap"
             if result is None:
                 return "resync"
             new_id = self._extract_order_id(result, fallback=order_id)
