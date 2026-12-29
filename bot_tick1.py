@@ -306,8 +306,6 @@ class PerpAutonomousBot:
                 self.equity = new_equity
                 self._mode = self._effective_mode()
                 await self._emit(f"EQUITY|{_now_str()}|{new_equity}|{self._mode}")
-                if self._mode != old_mode:
-                    await self._emit(f"{_now_str()} | Equity Mode | {self._mode} | Equity ${new_equity}")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -339,6 +337,7 @@ class PerpAutonomousBot:
                     Path("equity_state.json").write_text(json.dumps(state), encoding="utf-8")
                 except (IndexError, ValueError, OSError):
                     pass
+                return
             print(line, flush=True)
 
     async def log_open(
