@@ -8,7 +8,6 @@ import random
 import re
 import shlex
 import sys
-import time
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,12 +16,11 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple
 
 
-ORDER_SEQUENCE: tuple[tuple[str, bool], ...] = (
-    ("BTC", True), ("ETH", False), ("SOL", True), ("DOGE", False),
-    ("HYPE", True), ("ZEC", False), ("SUI", True), ("GOLD", False),
-)
-DEFAULT_SYMBOLS: tuple[str, ...] = tuple(sym for sym, _ in ORDER_SEQUENCE)
-SUPPORTED_SYMBOLS: Set[str] = set(DEFAULT_SYMBOLS)
+DEFAULT_SYMBOLS: tuple[str, ...] = ("HYPE", "SOL", "BTC", "ETH")
+
+SUPPORTED_SYMBOLS: Set[str] = {
+    "DOGE", "SUI", "HYPE", "SOL", "BTC", "ETH", "ZEC", "GOLD"
+}
 
 MARKET_ID_MAP: Dict[str, int] = {
     "BTC": 2,
@@ -36,23 +34,6 @@ MARKET_ID_MAP: Dict[str, int] = {
 }
 
 PAIR_CONTROL_FILE = Path(__file__).resolve().parent / "pair-control.json"
-CYCLE_STATE_FILE = Path(__file__).resolve().parent / "cycle-state.json"
-
-
-def _load_cycle_index() -> int:
-    try:
-        data = json.loads(CYCLE_STATE_FILE.read_text(encoding="utf-8"))
-        index = int(data.get("next_index", 0)) if isinstance(data, dict) else 0
-        return index % len(ORDER_SEQUENCE)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return 0
-
-
-def _save_cycle_index(index: int) -> None:
-    tmp = CYCLE_STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"next_index": int(index) % len(ORDER_SEQUENCE)}), encoding="utf-8")
-    os.replace(tmp, CYCLE_STATE_FILE)
-
 
 
 def _now_str() -> str:
@@ -72,7 +53,8 @@ def _short_err(exc: Exception) -> str:
     if m:
         return m.group(1)
 
-    return raw[:240]
+    head = raw.split(":", 1)[0].strip()
+    return head[:62].rstrip() + "..." if len(head) > 65 else head
 
 
 def _load_dotenv_if_present() -> None:
@@ -180,10 +162,17 @@ class BotConfig:
         default_factory=lambda: os.getenv("NET") or None
     )
 
-    min_notional_usdc: Decimal = Decimal("2000")
-    max_notional_usdc: Decimal = Decimal("3000")
-    cycle_interval_sec: float = 30.0
-    position_hold_sec: float = 20.0
+    min_notional_usdc: Decimal = field(
+        default_factory=lambda: Decimal(
+            os.getenv("MIN_NOTIONAL_USDC", "2250")
+        )
+    )
+
+    max_notional_usdc: Decimal = field(
+        default_factory=lambda: Decimal(
+            os.getenv("MAX_NOTIONAL_USDC", "2500")
+        )
+    )
 
     default_is_long: bool = True
 
@@ -193,8 +182,11 @@ class BotConfig:
         )
     )
 
-    poll_interval_sec: float = 0.10
-    close_retry_interval_sec: float = 0.25
+    poll_interval_sec: float = field(
+        default_factory=lambda: float(
+            os.getenv("POLL_INTERVAL_SEC", "0.25")
+        )
+    )
 
     auto_restart_loop: bool = field(
         default_factory=lambda: os.getenv(
@@ -242,11 +234,7 @@ class PerpAutonomousBot:
             private_key=cfg.private_key,
             subaccount=cfg.subaccount,
             net=cfg.net,
-            wait_for_finalized=False,
         )
-        # Read unified-account equity (not only free perp collateral) for sizing.
-        api_module = importlib.import_module("deepx_sdk.api")
-        self.api = api_module.ApiClient(net=cfg.net)
 
         self._specs: Dict[str, MarketSpecCache] = {}
         self._enabled: Set[str] = set()
@@ -254,8 +242,6 @@ class PerpAutonomousBot:
         self._tracked: Dict[str, TrackedOrder] = {}
         self._entry_price_raw: Dict[str, int] = {}
         self._open_side_map: Dict[str, bool] = {}
-        self._next_entry_at: Dict[str, float] = {}
-        self._next_close_at: Dict[str, float] = {}
 
         self._stop = asyncio.Event()
         self._ctrl_lock = asyncio.Lock()
@@ -464,6 +450,54 @@ class PerpAutonomousBot:
 
         return fallback_mark_raw, fallback_mark_raw
 
+    def _tick1_price_raw(
+        self,
+        *,
+        sym: str,
+        best_bid_raw: int,
+        best_ask_raw: int,
+        is_long: bool,
+        is_close_order: bool,
+        entry_price_raw: Optional[int] = None,
+    ) -> int:
+        """
+        Place one extra tick beyond the current same-side top of book.
+        Long: one tick below best bid. Short: one tick above best ask.
+        This keeps a small passive buffer without moving far from the market.
+        """
+        spec = self._get_spec(sym)
+        tick = max(1, spec.tick_size_raw)
+
+        if is_long:
+            anchor = best_bid_raw if best_bid_raw > 0 else best_ask_raw
+            snapped = self._snap_price_raw(anchor, spec, is_long=True)
+            price_raw = max(tick, snapped - tick)
+
+            # Keep at least one tick below the ask if the book is valid.
+            if best_ask_raw > 0 and price_raw >= best_ask_raw:
+                price_raw = max(
+                    tick,
+                    self._snap_price_raw(
+                        best_ask_raw - tick,
+                        spec,
+                        is_long=True,
+                    ),
+                )
+        else:
+            anchor = best_ask_raw if best_ask_raw > 0 else best_bid_raw
+            snapped = self._snap_price_raw(anchor, spec, is_long=False)
+            price_raw = snapped + tick
+
+            # Keep at least one tick above the bid if the book is valid.
+            if best_bid_raw > 0 and price_raw <= best_bid_raw:
+                price_raw = self._snap_price_raw(
+                    best_bid_raw + tick,
+                    spec,
+                    is_long=False,
+                )
+
+        return int(price_raw)
+
     def _random_entry_notional(self) -> Decimal:
         low = int(self.cfg.min_notional_usdc * 100)
         high = int(self.cfg.max_notional_usdc * 100)
@@ -472,196 +506,40 @@ class PerpAutonomousBot:
         cents = random.randint(low, high)
         return Decimal(cents) / Decimal(100)
 
-    def _account_equity_usdc(self) -> Decimal:
-        """Calculate DeepX account equity from deposits, borrows and live perp PnL/funding.
-
-        DeepX portfolio summaries expose totalDepositsUsd / totalBorrowsUsd;
-        live perp position snapshots expose unrealizedPnl / fundingPayment.
-        These are USD values, not risk-adjusted totalCollateral.
-        """
-        address = self.cfg.subaccount
-        portfolio_response = self.api.v1.account.subaccount_portfolio(
-            address=address,
-            include=["balances"],
-            auto_borrow=False,
-        )
-
-        def unwrap(value: Any) -> Any:
-            # REST responses may wrap the payload in data/result/portfolio.
-            current = value
-            for _ in range(4):
-                if not isinstance(current, dict):
-                    break
-                next_value = None
-                for key in ("data", "result", "portfolio", "account"):
-                    candidate = current.get(key)
-                    if isinstance(candidate, (dict, list)):
-                        next_value = candidate
-                        break
-                if next_value is None:
-                    break
-                current = next_value
-            return current
-
-        portfolio = unwrap(portfolio_response)
-        if isinstance(portfolio, list):
-            portfolio = next((x for x in portfolio if isinstance(x, dict)), None)
-        if not isinstance(portfolio, dict):
-            raise RuntimeError(
-                f"Unexpected DeepX portfolio response type: {type(portfolio).__name__}"
-            )
-
-        def find_decimal(obj: Any, keys: tuple[str, ...]) -> Optional[Decimal]:
-            if isinstance(obj, dict):
-                for key in keys:
-                    value = obj.get(key)
-                    if value is not None and str(value).strip() != "":
-                        try:
-                            return Decimal(str(value))
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"Invalid DeepX portfolio field {key}: {value!r}"
-                            ) from exc
-                for value in obj.values():
-                    found = find_decimal(value, keys)
-                    if found is not None:
-                        return found
-            elif isinstance(obj, list):
-                for item in obj:
-                    found = find_decimal(item, keys)
-                    if found is not None:
-                        return found
-            return None
-
-        deposits = find_decimal(
-            portfolio, ("totalDepositsUsd", "totalDeposits", "total_deposits_usd")
-        )
-        borrows = find_decimal(
-            portfolio, ("totalBorrowsUsd", "totalBorrows", "total_borrows_usd")
-        )
-
-        # Prefer an explicit net account value if this API version supplies it.
-        explicit_equity = find_decimal(
-            portfolio,
-            ("netAccountValueUsd", "netAccountValue", "accountEquityUsd",
-             "accountEquity", "account_equity", "equityUsd"),
-        )
-        if explicit_equity is not None:
-            if explicit_equity <= 0:
-                raise RuntimeError(
-                    f"DeepX account equity is not positive: {explicit_equity}"
-                )
-            return explicit_equity
-
-        if deposits is None or borrows is None:
-            keys = list(portfolio.keys())
-            raise RuntimeError(
-                "DeepX portfolio response is missing totalDepositsUsd or "
-                f"totalBorrowsUsd; received fields={keys}"
-            )
-
-        positions_response = self.api.v1.account.subaccount_perp_positions(
-            address=address
-        )
-        positions = unwrap(positions_response)
-        if isinstance(positions, dict):
-            # Some API versions wrap the position array under a named collection.
-            for key in ("positions", "items", "results"):
-                if isinstance(positions.get(key), list):
-                    positions = positions[key]
-                    break
-        if positions is None:
-            positions = []
-        if not isinstance(positions, list):
-            raise RuntimeError(
-                f"Unexpected DeepX positions response type: {type(positions).__name__}"
-            )
-
-        unsettled_pnl = Decimal("0")
-        unsettled_funding = Decimal("0")
-        for position in positions:
-            if not isinstance(position, dict):
-                continue
-            pnl_value = position.get(
-                "unrealizedPnl",
-                position.get("unrealizedPnlUsd", position.get("unsettledPnl", "0")),
-            )
-            funding_value = position.get(
-                "fundingPayment",
-                position.get(
-                    "unsettledFundingUsd",
-                    position.get("unsettledFunding", "0"),
-                ),
-            )
-            try:
-                unsettled_pnl += Decimal(str(pnl_value or "0"))
-                unsettled_funding += Decimal(str(funding_value or "0"))
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Invalid live position PnL/funding fields: {position!r}"
-                ) from exc
-
-        equity = deposits - borrows + unsettled_pnl + unsettled_funding
-        if equity <= 0:
-            raise RuntimeError(
-                "Calculated DeepX account equity is not positive: "
-                f"deposits={deposits}, borrows={borrows}, "
-                f"unsettledPnl={unsettled_pnl}, funding={unsettled_funding}"
-            )
-        return equity
-
     def _open_size_raw(
         self,
         mark_price_raw: int,
         sym: str,
     ) -> int:
-        """Size an entry from 95% of unified account equity and effective leverage.
 
-        DeepX leverage values are scaled by 1,000 (e.g. 10x = 10,000).
-        Equity is read in USDC from the subaccount portfolio API; the mark
-        price and resulting quantity use the market's chain base units.
-        """
         spec = self._get_spec(sym)
-        if int(mark_price_raw) <= 0:
-            raise ValueError(f"{sym}: invalid mark price")
 
-        perp = self.client.perp_market
-        equity_usdc = self._account_equity_usdc()
-        equity_raw = int(
-            (equity_usdc * (Decimal(10) ** self.cfg.quote_decimals))
-            .to_integral_value(rounding=ROUND_DOWN)
+        mark_dec = from_quote_unit(
+            mark_price_raw,
+            self.cfg.quote_decimals,
         )
-        leverage_scaled = int(
-            perp.effective_leverage_for(
-                market_id=spec.market_id,
-                subaccount=self.cfg.subaccount,
-            )
-        )
-        if equity_raw <= 0:
-            raise ValueError("Subaccount total account equity is not positive")
-        if leverage_scaled <= 0:
-            raise ValueError(f"{sym}: effective leverage is zero")
 
-        # Initial entry target = exactly 95% of total unified-account equity
-        # as the margin budget, multiplied by DeepX's effective leverage.
-        # Exchange risk limits can still reject an order; never silently
-        # substitute a smaller percentage of the requested account equity.
-        numerator = (
-            Decimal(equity_raw)
-            * Decimal("0.95")
-            * Decimal(leverage_scaled)
-            * (Decimal(10) ** spec.base_decimals)
+        if mark_dec <= 0:
+            return spec.min_order_size_raw
+
+        notional = self._random_entry_notional()
+
+        b_scale = Decimal(10) ** -spec.base_decimals
+
+        base_qty = (
+            notional / mark_dec
+        ).quantize(
+            b_scale,
+            rounding=ROUND_DOWN,
         )
-        denominator = Decimal(1000) * Decimal(int(mark_price_raw))
-        raw_qty = int((numerator / denominator).to_integral_value(rounding=ROUND_DOWN))
-        step = max(1, spec.step_size_raw)
-        raw_qty = (raw_qty // step) * step
-        if raw_qty < spec.min_order_size_raw:
-            raise ValueError(
-                f"{sym}: full-collateral size is below market minimum "
-                f"({raw_qty} < {spec.min_order_size_raw})"
-            )
-        return raw_qty
+
+        return self._snap_size_raw(
+            to_base_unit(
+                base_qty,
+                spec.base_decimals,
+            ),
+            spec,
+        )
 
     @staticmethod
     def _extract_order_id(
@@ -778,7 +656,7 @@ class PerpAutonomousBot:
             active_orders,
         )
 
-    async def _submit_ioc_taker(
+    async def _submit_limit_maker(
         self,
         *,
         sym: str,
@@ -793,12 +671,14 @@ class PerpAutonomousBot:
             return
 
         res = await asyncio.to_thread(
-            self.client.perp_market.place_perp_order_ioc,
+            self.client.perp_market.place_perp_order_limit,
             market_id=market_id,
             is_long=is_long,
             size=int(size_raw),
             price=int(price_raw),
-            reduce_only=is_close_order,
+            take_profit=None,
+            stop_loss=None,
+            post_only=1,
         )
 
         oid = self._extract_order_id(res)
@@ -815,10 +695,6 @@ class PerpAutonomousBot:
 
         if is_close_order:
 
-            self._next_close_at[sym] = (
-                time.monotonic() + self.cfg.close_retry_interval_sec
-            )
-
             await self.log_close(
                 sym,
                 is_long,
@@ -828,13 +704,73 @@ class PerpAutonomousBot:
         else:
 
             self._entry_price_raw[sym] = int(price_raw)
-            self._next_entry_at[sym] = time.monotonic() + self.cfg.cycle_interval_sec
 
             await self.log_open(
                 sym,
                 is_long,
                 int(price_raw),
             )
+
+    async def _atomic_modify_maker(
+        self,
+        *,
+        sym: str,
+        market_id: int,
+        order_id: int,
+        is_long: bool,
+        new_price_raw: int,
+        remaining_size_raw: int,
+        is_close_order: bool,
+    ) -> None:
+
+        if int(remaining_size_raw) <= 0:
+            return
+
+        try:
+
+            res = await asyncio.to_thread(
+                self.client.perp_market.modify_order,
+                market_id=market_id,
+                order_id=int(order_id),
+                is_long=is_long,
+                price=int(new_price_raw),
+                size=int(remaining_size_raw),
+                new_total_quantity=None,
+                take_profit=None,
+                stop_loss=None,
+                post_only=1,
+            )
+
+        except Exception as exc:
+
+            if (
+                "OrderNotFound" in str(exc)
+                or "22_13" in str(exc)
+            ):
+
+                self._tracked.pop(sym, None)
+                return
+
+            raise
+
+        new_oid = self._extract_order_id(
+            res,
+            fallback=int(order_id),
+        )
+
+        self._tracked[sym] = TrackedOrder(
+            int(new_oid),
+            is_long,
+            is_close_order,
+            int(new_price_raw),
+            int(remaining_size_raw),
+        )
+
+        await self.log_modify(
+            sym,
+            is_long,
+            int(new_price_raw),
+        )
 
     async def _cancel_order(
         self,
@@ -899,33 +835,74 @@ class PerpAutonomousBot:
 
                     close_is_long = not pos_is_long
 
-                    if active_orders:
-                        for order in active_orders:
-                            await self._cancel_order(
-                                sym,
-                                spec.market_id,
-                                int(getattr(order, "order_id")),
-                            )
-                        continue
-
-                    if time.monotonic() < self._next_close_at.get(sym, 0.0):
-                        await asyncio.sleep(self.cfg.poll_interval_sec)
-                        continue
-
-                    close_price = self._snap_price_raw(
-                        mark_raw,
-                        spec,
-                        close_is_long,
-                    )
-
-                    await self._submit_ioc_taker(
+                    expected_close_price = self._tick1_price_raw(
                         sym=sym,
-                        market_id=spec.market_id,
+                        best_bid_raw=best_bid_raw,
+                        best_ask_raw=best_ask_raw,
                         is_long=close_is_long,
-                        size_raw=pos_size_raw,
-                        price_raw=close_price,
                         is_close_order=True,
+                        entry_price_raw=(
+                            entry_raw if entry_raw > 0 else None
+                        ),
                     )
+
+                    if active_orders:
+
+                        order = active_orders[0]
+
+                        oid = int(
+                            getattr(order, "order_id")
+                        )
+
+                        detail = await asyncio.to_thread(
+                            self._fetch_order_detail,
+                            oid,
+                        )
+
+                        rem_raw = (
+                            int(getattr(detail, "size_remain", 0))
+                            if detail is not None
+                            else pos_size_raw
+                        )
+
+                        target_rem = min(
+                            pos_size_raw,
+                            rem_raw,
+                        )
+
+                        prev = self._tracked.get(sym)
+
+                        last_price = (
+                            prev.target_price_raw
+                            if prev and prev.is_close_order
+                            else -1
+                        )
+
+                        if (
+                            target_rem > 0
+                            and expected_close_price != last_price
+                        ):
+
+                            await self._atomic_modify_maker(
+                                sym=sym,
+                                market_id=spec.market_id,
+                                order_id=oid,
+                                is_long=close_is_long,
+                                new_price_raw=expected_close_price,
+                                remaining_size_raw=target_rem,
+                                is_close_order=True,
+                            )
+
+                    else:
+
+                        await self._submit_limit_maker(
+                            sym=sym,
+                            market_id=spec.market_id,
+                            is_long=close_is_long,
+                            size_raw=pos_size_raw,
+                            price_raw=expected_close_price,
+                            is_close_order=True,
+                        )
 
                 else:
 
@@ -934,39 +911,117 @@ class PerpAutonomousBot:
                     open_side = self._next_initial_side(sym)
 
                     if active_orders:
-                        for order in active_orders:
-                            await self._cancel_order(
-                                sym,
-                                spec.market_id,
-                                int(getattr(order, "order_id")),
-                            )
-                        continue
 
-                    if time.monotonic() < self._next_entry_at.get(sym, 0.0):
-                        await asyncio.sleep(
-                            min(
-                                self.cfg.poll_interval_sec,
-                                max(0.0, self._next_entry_at[sym] - time.monotonic()),
+                        order = active_orders[0]
+
+                        oid = int(
+                            getattr(order, "order_id")
+                        )
+
+                        detail = await asyncio.to_thread(
+                            self._fetch_order_detail,
+                            oid,
+                        )
+
+                        if detail is None:
+
+                            self._tracked.pop(sym, None)
+
+                            await asyncio.sleep(
+                                self.cfg.poll_interval_sec
+                            )
+
+                            continue
+
+                        orig_raw = int(
+                            getattr(detail, "size", 0)
+                        )
+
+                        rem_raw = int(
+                            getattr(detail, "size_remain", 0)
+                        )
+
+                        filled_raw = int(
+                            getattr(
+                                detail,
+                                "size_filled",
+                                max(0, orig_raw - rem_raw),
                             )
                         )
-                        continue
 
-                    open_sz = self._open_size_raw(mark_raw, sym)
+                        if rem_raw <= 0:
 
-                    open_pr = self._snap_price_raw(
-                        mark_raw,
-                        spec,
-                        open_side,
-                    )
+                            self._tracked.pop(sym, None)
 
-                    await self._submit_ioc_taker(
-                        sym=sym,
-                        market_id=spec.market_id,
-                        is_long=open_side,
-                        size_raw=open_sz,
-                        price_raw=open_pr,
-                        is_close_order=False,
-                    )
+                            await asyncio.sleep(
+                                self.cfg.poll_interval_sec
+                            )
+
+                            continue
+
+                        expected_open_price = self._tick1_price_raw(
+                            sym=sym,
+                            best_bid_raw=best_bid_raw,
+                            best_ask_raw=best_ask_raw,
+                            is_long=open_side,
+                            is_close_order=False,
+                        )
+
+                        prev = self._tracked.get(sym)
+
+                        last_price = (
+                            prev.target_price_raw
+                            if prev and not prev.is_close_order
+                            else -1
+                        )
+
+                        if expected_open_price != last_price:
+
+                            if filled_raw > 0 and rem_raw > 0:
+
+                                await self._cancel_order(
+                                    sym,
+                                    spec.market_id,
+                                    oid,
+                                )
+
+                                continue
+
+                            await self._atomic_modify_maker(
+                                sym=sym,
+                                market_id=spec.market_id,
+                                order_id=oid,
+                                is_long=open_side,
+                                new_price_raw=expected_open_price,
+                                remaining_size_raw=rem_raw,
+                                is_close_order=False,
+                            )
+
+                    else:
+
+                        self._tracked.pop(sym, None)
+
+                        open_sz = self._open_size_raw(
+                            mark_raw,
+                            sym,
+                        )
+
+                        open_pr = self._tick1_price_raw(
+                            sym=sym,
+                            best_bid_raw=best_bid_raw,
+                            best_ask_raw=best_ask_raw,
+                            is_long=open_side,
+                            is_close_order=False,
+                        )
+
+                        await self._submit_limit_maker(
+                            sym=sym,
+                            market_id=spec.market_id,
+                            is_long=open_side,
+                            size_raw=open_sz,
+                            price_raw=open_pr,
+                            is_close_order=False,
+                        )
 
             except asyncio.CancelledError:
                 break
@@ -983,15 +1038,38 @@ class PerpAutonomousBot:
             )
 
     async def _enable_locked(self, sym: str) -> None:
+
         self._enabled.add(sym)
-        side = dict(ORDER_SEQUENCE).get(sym)
-        if side is not None:
-            self._open_side_map[sym] = side
-        await asyncio.to_thread(self._get_spec, sym)
+
+        self._open_side_map.setdefault(sym, bool(random.getrandbits(1)))
+
+        await asyncio.to_thread(
+            self._get_spec,
+            sym,
+        )
+
+        self._tasks[sym] = asyncio.create_task(
+            self._symbol_loop(sym),
+            name=f"perp-{sym}",
+        )
 
     async def _disable_locked(self, sym: str) -> None:
+
         self._enabled.discard(sym)
+
         self._tracked.pop(sym, None)
+
+        task = self._tasks.pop(sym, None)
+
+        if task is not None and not task.done():
+
+            task.cancel()
+
+            try:
+                await task
+
+            except asyncio.CancelledError:
+                pass
 
     async def enable_symbols(
         self,
@@ -1070,7 +1148,15 @@ class PerpAutonomousBot:
 
         async with self._ctrl_lock:
 
-            # Each market keeps its configured ORDER_SEQUENCE side.
+            # On the first startup, randomly distribute exactly half the
+            # markets to Long and the remainder to Short (odd count rounds up).
+            if not self._enabled and target:
+                shuffled = list(target)
+                random.shuffle(shuffled)
+                long_count = (len(shuffled) + 1) // 2
+                for index, market in enumerate(shuffled):
+                    self._open_side_map[market] = index < long_count
+
             for sym in list(self._enabled - target):
 
                 await self._disable_locked(sym)
@@ -1113,556 +1199,6 @@ class PerpAutonomousBot:
             except Exception as exc:
                 await self.log_error("CONTROL", exc)
             await asyncio.sleep(1.0)
-
-    def _read_position_for_sequence(self, sym: str):
-        spec = self._get_spec(sym)
-        positions = self.client.perp_market.user_perp_positions(
-            user=self.cfg.subaccount, market_ids=[spec.market_id]
-        )
-        for p in positions:
-            amount = int(getattr(p, "base_asset_amount", 0))
-            if amount:
-                side_attr = getattr(p, "is_long", None)
-                is_long = bool(side_attr) if side_attr is not None else amount > 0
-                return abs(amount), is_long, int(getattr(p, "entry_price", 0) or 0)
-        return 0, None, 0
-
-    def _taker_price_raw(self, sym: str, is_buy: bool) -> int:
-        spec = self._get_spec(sym)
-        mark = int(self.client.perp_market.mark_price_for(market_id=spec.market_id))
-        bid, ask = self._fetch_orderbook_ticks(spec.market_id, mark)
-        # IOC buy crosses the ask; IOC sell crosses the bid.
-        raw = ask if is_buy else bid
-        tick = max(1, spec.tick_size_raw)
-        if is_buy:
-            return max(tick, ((int(raw) + tick - 1) // tick) * tick)
-        return max(tick, (int(raw) // tick) * tick)
-
-    def _find_sequence_limit_order(self, sym: str, is_long: bool):
-        """Return active GTC order details, including fills on this order ID."""
-        spec = self._get_spec(sym)
-        orders = self.client.perp_market.user_active_orders(
-            user=self.cfg.subaccount
-        )
-        for order in orders:
-            if int(getattr(order, "market_id", -1)) != spec.market_id:
-                continue
-            order_id = int(getattr(order, "order_id"))
-            try:
-                detail = self.client.perp_market.order_info(user=self.cfg.subaccount, order_id=order_id)
-            except Exception as exc:
-                if self._chain_code(exc, "22_13") or "OrderNotFound" in str(exc):
-                    continue
-                raise
-            if (
-                bool(getattr(detail, "is_long", False)) == bool(is_long)
-                and int(getattr(detail, "order_type", -1)) == 0
-                and int(getattr(detail, "size_remain", 0)) > 0
-            ):
-                return (
-                    order_id,
-                    int(getattr(detail, "price", 0)),
-                    int(getattr(detail, "size_remain", 0)),
-                    int(getattr(detail, "size_filled", 0)),
-                )
-        return None
-
-    @staticmethod
-    def _chain_code(exc: Exception, code: str) -> bool:
-        raw = str(exc)
-        return code in raw or code.replace("_", "") in raw
-
-    def _order_info_safe(self, order_id: int):
-        try:
-            return self.client.perp_market.order_info(
-                user=self.cfg.subaccount, order_id=int(order_id)
-            )
-        except Exception as exc:
-            if self._chain_code(exc, "22_13") or "OrderNotFound" in str(exc):
-                return None
-            raise
-
-    async def _cancel_order_safe(self, market_id: int, order_id: int) -> bool:
-        try:
-            await asyncio.to_thread(self.client.perp_market.cancel_order,
-                                    market_id=int(market_id), order_id=int(order_id))
-            return True
-        except Exception as exc:
-            if self._chain_code(exc, "22_13") or "OrderNotFound" in str(exc):
-                return False
-            raise
-
-    async def _modify_order_safe(self, *, sym: str, market_id: int, order_id: int,
-                                 is_long: bool, price: int, new_total_quantity: int,
-                                 reduce_only: bool):
-        try:
-            return await asyncio.to_thread(
-                self.client.perp_market.modify_order,
-                market_id=int(market_id), order_id=int(order_id),
-                is_long=bool(is_long), price=int(price),
-                new_total_quantity=int(new_total_quantity),
-                order_type=0, post_only=0, reduce_only=bool(reduce_only),
-            )
-        except Exception as exc:
-            if self._chain_code(exc, "22_13") or "OrderNotFound" in str(exc):
-                await self._emit(f"{_now_str()} | Order Gone | {sym} | OrderID={order_id}; refresh state")
-                return None
-            if reduce_only and (self._chain_code(exc, "22_42") or "InvalidReduceOnlySize" in str(exc)):
-                await self._cancel_order_safe(market_id, order_id)
-                await self._emit(f"{_now_str()} | Close Resync | {sym} | stale reduce-only size; reread position")
-                return None
-            if not reduce_only and (self._chain_code(exc, "22_70") or "LeverageCapExceeded" in str(exc)):
-                await self._emit(f"{_now_str()} | Size Rejected | {sym} | leverage cap during modify; shrink target")
-                return "CAP"
-            raise
-
-    async def _maintain_sequence_limit(
-        self,
-        *,
-        sym: str,
-        market_id: int,
-        is_long: bool,
-        remaining_size: int,
-        is_close: bool,
-        allow_modify: bool = True,
-    ) -> str:
-        if remaining_size <= 0:
-            return "complete"
-
-        # Best ask for buys / best bid for sells: a marketable GTC limit.
-        # post_only=0 permits the order to execute as Taker immediately.
-        price = await asyncio.to_thread(
-            self._taker_price_raw, sym, is_long
-        )
-        existing = await asyncio.to_thread(
-            self._find_sequence_limit_order, sym, is_long
-        )
-
-        if existing is None:
-            try:
-                result = await asyncio.to_thread(
-                    self.client.perp_market.place_perp_order,
-                    market_id=market_id, is_long=is_long, size=int(remaining_size),
-                    price=int(price), order_type=0, post_only=0, reduce_only=is_close,
-                )
-            except Exception as exc:
-                if is_close and (self._chain_code(exc, "22_42") or "InvalidReduceOnlySize" in str(exc)):
-                    await self._emit(f"{_now_str()} | Close Resync | {sym} | position changed before submit")
-                    return "resync"
-                if not is_close and (self._chain_code(exc, "22_70") or "LeverageCapExceeded" in str(exc)):
-                    await self._emit(f"{_now_str()} | Size Rejected | {sym} | leverage cap; reduce entry size")
-                    return "cap"
-                raise
-            order_id = self._extract_order_id(result)
-            await self._emit(
-                f"{_now_str()} | Submit | {sym} | "
-                f"{'Close' if is_close else 'Open'} | "
-                f"{'Long' if is_long else 'Short'} | {price}"
-                + (f" | OrderID={order_id}" if order_id is not None else "")
-            )
-            return "placed"
-
-        order_id, old_price, old_remaining, old_filled = existing
-        # Modify only when price has moved. The SDK's new_total_quantity is
-        # relative to THIS order ID, so include its fills plus the exact
-        # currently-unfilled position/order remainder.
-        if old_price != price:
-            if not allow_modify:
-                await self._cancel_order_safe(market_id, int(order_id))
-                await self._emit(
-                    f"{_now_str()} | Cancel Remainder | {sym} | "
-                    f"{'Close' if is_close else 'Open'} | remaining={old_remaining}"
-                )
-                return "cancelled"
-
-            result = await self._modify_order_safe(
-                sym=sym, market_id=market_id, order_id=order_id,
-                is_long=is_long, price=int(price),
-                new_total_quantity=int(remaining_size + old_filled),
-                reduce_only=is_close,
-            )
-            if result == "CAP":
-                return "cap"
-            if result is None:
-                return "resync"
-            new_id = self._extract_order_id(result, fallback=order_id)
-            await self._emit(
-                f"{_now_str()} | Modify | {sym} | "
-                f"{'Close' if is_close else 'Open'} | "
-                f"{'Long' if is_long else 'Short'} | {price}"
-                + (f" | OrderID={new_id}" if new_id is not None else "")
-            )
-            return "modified"
-
-        return "unchanged"
-
-    async def _trade_sequence_pair(self, sym: str, is_long: bool) -> None:
-        started = time.monotonic()
-        spec = await asyncio.to_thread(self._get_spec, sym)
-        mark = int(await asyncio.to_thread(
-            self.client.perp_market.mark_price_for, market_id=spec.market_id
-        ))
-        target_size = await asyncio.to_thread(self._open_size_raw, mark, sym)
-        await self._emit(
-            f"{_now_str()} | Cycle | {sym} | {'LONG' if is_long else 'SHORT'} "
-            f"| 95% total account equity size={target_size}"
-        )
-
-        # Entry: allow one price-drift modification only. If price moves away
-        # again after that amendment, cancel only the still-unfilled remainder.
-        entry_modified = False
-        entry_abandoned = False
-        while not self._stop.is_set():
-            current_size, current_side, _ = await asyncio.to_thread(
-                self._read_position_for_sequence, sym
-            )
-            if current_size >= target_size and current_side == is_long:
-                break
-            if current_size and current_side != is_long:
-                raise RuntimeError(
-                    f"{sym}: existing opposite-side position detected; refusing to add risk"
-                )
-            remaining = max(0, target_size - current_size)
-            if remaining <= 0:
-                break
-            action = await self._maintain_sequence_limit(
-                sym=sym,
-                market_id=spec.market_id,
-                is_long=is_long,
-                remaining_size=remaining,
-                is_close=False,
-                allow_modify=not entry_modified,
-            )
-            if action == "modified":
-                entry_modified = True
-            elif action == "cancelled":
-                entry_abandoned = True
-                break
-            elif action == "cap":
-                raise RuntimeError(
-                    f"{sym}: DeepX rejected the exact 95% total-equity entry size "
-                    "under its live leverage/margin cap; refusing to silently resize"
-                )
-            await asyncio.sleep(self.cfg.poll_interval_sec)
-
-        current_size, current_side, entry_price = await asyncio.to_thread(
-            self._read_position_for_sequence, sym
-        )
-        if current_size <= 0 or current_side != is_long:
-            if entry_abandoned:
-                await self._emit(f"{_now_str()} | Entry Skipped | {sym} | no fill after one modify; moving to next symbol")
-                return
-            raise RuntimeError(f"{sym}: entry did not produce the requested position")
-        await self.log_open(sym, is_long, entry_price or mark)
-
-        # Hold for the configured interval after the full entry is confirmed.
-        hold_until = time.monotonic() + self.cfg.position_hold_sec
-        while not self._stop.is_set() and time.monotonic() < hold_until:
-            await asyncio.sleep(min(0.1, max(0.0, hold_until - time.monotonic())))
-
-        # Close: same GTC + post_only=0 behaviour, with price/remaining quantity
-        # updated by modify_order until the position is confirmed flat.
-        last_close_price = 0
-        close_total_size: Optional[int] = None
-        while not self._stop.is_set():
-            current_size, current_side, _ = await asyncio.to_thread(
-                self._read_position_for_sequence, sym
-            )
-            if current_size <= 0:
-                break
-            if current_side != is_long:
-                raise RuntimeError(f"{sym}: position side changed during close")
-            close_is_long = not is_long
-            # Freeze the original close total once. On later partial fills,
-            # modify_order receives this total so the SDK subtracts its own
-            # already-filled amount and replaces only the exact remainder.
-            if close_total_size is None:
-                close_total_size = current_size
-            last_close_price = await asyncio.to_thread(
-                self._taker_price_raw, sym, close_is_long
-            )
-            await self._maintain_sequence_limit(
-                sym=sym,
-                market_id=spec.market_id,
-                is_long=close_is_long,
-                remaining_size=current_size,
-                is_close=True,
-            )
-            await asyncio.sleep(self.cfg.close_retry_interval_sec)
-
-        if last_close_price:
-            await self.log_close(sym, is_long, last_close_price)
-
-        # Aim for a 30-second pair slot; slow exchange fills can extend it.
-        remaining_slot = self.cfg.cycle_interval_sec - (time.monotonic() - started)
-        if remaining_slot > 0:
-            await asyncio.sleep(remaining_slot)
-
-    async def _recover_startup_state(self) -> int:
-        """Close all pre-existing positions first, then reconcile orphan orders."""
-        # Preserve the next symbol across worker restarts; recovered live state
-        # below takes precedence and updates this cursor.
-        resume_index = _load_cycle_index()
-        recovered_positions = False
-        recovered_orders: list[int] = []
-
-        # Pass 1: scan and close every existing position before touching
-        # standalone resting orders in any other market.
-        for index, (sym, _) in enumerate(ORDER_SEQUENCE):
-            if self._stop.is_set():
-                break
-            spec = await asyncio.to_thread(self._get_spec, sym)
-            current_size, current_side, _ = await asyncio.to_thread(
-                self._read_position_for_sequence, sym
-            )
-            if current_size <= 0 or current_side is None:
-                continue
-
-            recovered_positions = True
-            close_side = not current_side
-            await self._emit(
-                f"{_now_str()} | Startup Recovery | {sym} | "
-                f"Existing position={current_size} | "
-                f"{'LONG' if current_side else 'SHORT'}"
-            )
-            active = await asyncio.to_thread(
-                self.client.perp_market.user_active_orders,
-                user=self.cfg.subaccount,
-            )
-            market_orders = [
-                o for o in active
-                if int(getattr(o, "market_id", -1)) == spec.market_id
-            ]
-            kept_close_order = False
-            for order in market_orders:
-                oid = int(getattr(order, "order_id"))
-                detail = await asyncio.to_thread(self._order_info_safe, oid)
-                if detail is None:
-                    continue
-                order_side = bool(getattr(detail, "is_long", False))
-                is_reduce = bool(getattr(detail, "reduce_only", False))
-                remain = int(getattr(detail, "size_remain", 0))
-                filled = int(getattr(detail, "size_filled", 0))
-                if order_side == close_side and is_reduce and remain > 0 and not kept_close_order:
-                    # Amend the existing close order to the exact live position
-                    # remainder (plus this order ID's fills, per SDK semantics).
-                    price = await asyncio.to_thread(
-                        self._taker_price_raw, sym, close_side
-                    )
-                    result = await self._modify_order_safe(
-                        sym=sym, market_id=spec.market_id, order_id=oid,
-                        is_long=close_side, price=int(price),
-                        new_total_quantity=int(current_size + filled), reduce_only=True,
-                    )
-                    new_id = self._extract_order_id(result, fallback=oid)
-                    await self._emit(
-                        f"{_now_str()} | Startup Modify Close | {sym} | "
-                        f"remaining={current_size}"
-                        + (f" | OrderID={new_id}" if new_id is not None else "")
-                    )
-                    kept_close_order = True
-                else:
-                    await self._cancel_order_safe(spec.market_id, oid)
-
-            last_price = 0
-            while not self._stop.is_set():
-                current_size, current_side, _ = await asyncio.to_thread(
-                    self._read_position_for_sequence, sym
-                )
-                if current_size <= 0:
-                    break
-                if current_side != bool(not close_side):
-                    raise RuntimeError(f"{sym}: side changed during startup recovery")
-                last_price = await asyncio.to_thread(
-                    self._taker_price_raw, sym, close_side
-                )
-                await self._maintain_sequence_limit(
-                    sym=sym,
-                    market_id=spec.market_id,
-                    is_long=close_side,
-                    remaining_size=current_size,
-                    is_close=True,
-                )
-                await asyncio.sleep(self.cfg.close_retry_interval_sec)
-            if last_price:
-                await self.log_close(sym, bool(not close_side), last_price)
-
-            # Remove any stale residual reduce-only order after flat confirmation.
-            active = await asyncio.to_thread(
-                self.client.perp_market.user_active_orders,
-                user=self.cfg.subaccount,
-            )
-            for order in active:
-                if int(getattr(order, "market_id", -1)) == spec.market_id:
-                    await self._cancel_order_safe(spec.market_id, int(getattr(order, "order_id")))
-            resume_index = (index + 1) % len(ORDER_SEQUENCE)
-
-        # Pass 2: no pre-existing positions remain. Amend each orphan entry
-        # order once at the live marketable price, then cancel only its remainder.
-        for index, (sym, _) in enumerate(ORDER_SEQUENCE):
-            if self._stop.is_set():
-                break
-            spec = await asyncio.to_thread(self._get_spec, sym)
-            current_size, current_side, _ = await asyncio.to_thread(
-                self._read_position_for_sequence, sym
-            )
-            if current_size > 0:
-                # A fill may have arrived during the first pass; leave it for
-                # the same exact-quantity recovery close path below.
-                close_side = not bool(current_side)
-                while not self._stop.is_set():
-                    current_size, current_side, _ = await asyncio.to_thread(
-                        self._read_position_for_sequence, sym
-                    )
-                    if current_size <= 0:
-                        break
-                    await self._maintain_sequence_limit(
-                        sym=sym,
-                        market_id=spec.market_id,
-                        is_long=close_side,
-                        remaining_size=current_size,
-                        is_close=True,
-                    )
-                    await asyncio.sleep(self.cfg.close_retry_interval_sec)
-                resume_index = (index + 1) % len(ORDER_SEQUENCE)
-                continue
-
-            active = await asyncio.to_thread(
-                self.client.perp_market.user_active_orders,
-                user=self.cfg.subaccount,
-            )
-            market_orders = [
-                o for o in active
-                if int(getattr(o, "market_id", -1)) == spec.market_id
-            ]
-            if not market_orders:
-                continue
-
-            amended_any = False
-            for order in market_orders:
-                oid = int(getattr(order, "order_id"))
-                detail = await asyncio.to_thread(self._order_info_safe, oid)
-                if detail is None:
-                    continue
-                remain = int(getattr(detail, "size_remain", 0))
-                filled = int(getattr(detail, "size_filled", 0))
-                order_side = bool(getattr(detail, "is_long", False))
-                is_reduce = bool(getattr(detail, "reduce_only", False))
-                if remain <= 0:
-                    continue
-                if is_reduce:
-                    await asyncio.to_thread(
-                        self.client.perp_market.cancel_order,
-                        market_id=spec.market_id,
-                        order_id=oid,
-                    )
-                    continue
-                price = await asyncio.to_thread(
-                    self._taker_price_raw, sym, order_side
-                )
-                result = await self._modify_order_safe(
-                    sym=sym, market_id=spec.market_id, order_id=oid,
-                    is_long=order_side, price=int(price),
-                    new_total_quantity=int(remain + filled), reduce_only=False,
-                )
-                if result is None:
-                    continue
-                new_id = self._extract_order_id(result, fallback=oid)
-                amended_any = True
-                await self._emit(
-                    f"{_now_str()} | Startup Modify | {sym} | "
-                    f"{'LONG' if order_side else 'SHORT'} | {price}"
-                    + (f" | OrderID={new_id}" if new_id is not None else "")
-                )
-
-            if amended_any:
-                recovered_orders.append(index)
-                await asyncio.sleep(self.cfg.poll_interval_sec)
-                now_size, now_side, _ = await asyncio.to_thread(
-                    self._read_position_for_sequence, sym
-                )
-                if now_size > 0 and now_side is not None:
-                    # The startup order partially/fully filled. Cancel only
-                    # remaining entry orders, then close exactly the live position.
-                    active = await asyncio.to_thread(
-                        self.client.perp_market.user_active_orders,
-                        user=self.cfg.subaccount,
-                    )
-                    for pending in active:
-                        if int(getattr(pending, "market_id", -1)) == spec.market_id:
-                            await self._cancel_order_safe(spec.market_id, int(getattr(pending, "order_id")))
-                    close_side = not now_side
-                    last_price = 0
-                    while not self._stop.is_set():
-                        now_size, now_side, _ = await asyncio.to_thread(
-                            self._read_position_for_sequence, sym
-                        )
-                        if now_size <= 0:
-                            break
-                        last_price = await asyncio.to_thread(
-                            self._taker_price_raw, sym, close_side
-                        )
-                        await self._maintain_sequence_limit(
-                            sym=sym,
-                            market_id=spec.market_id,
-                            is_long=close_side,
-                            remaining_size=now_size,
-                            is_close=True,
-                        )
-                        await asyncio.sleep(self.cfg.close_retry_interval_sec)
-                    if last_price:
-                        await self.log_close(sym, bool(not close_side), last_price)
-                    resume_index = (index + 1) % len(ORDER_SEQUENCE)
-                else:
-                    # No fill: the required one-time amendment is complete;
-                    # cancel all remaining quantities and retry this same coin.
-                    active = await asyncio.to_thread(
-                        self.client.perp_market.user_active_orders,
-                        user=self.cfg.subaccount,
-                    )
-                    for pending in active:
-                        if int(getattr(pending, "market_id", -1)) == spec.market_id:
-                            await self._cancel_order_safe(spec.market_id, int(getattr(pending, "order_id")))
-                    resume_index = index
-
-        _save_cycle_index(resume_index)
-
-        if recovered_positions or recovered_orders:
-            await self._emit(
-                f"{_now_str()} | Startup Recovery Complete | "
-                f"Next={ORDER_SEQUENCE[resume_index][0]}"
-            )
-        else:
-            await self._emit(
-                f"{_now_str()} | Startup Scan | No positions or open orders"
-            )
-        return resume_index
-
-    async def sequential_trading_loop(self, start_index: int = 0) -> None:
-        # Resume after startup recovery; only advance after a pair is closed.
-        index = start_index % len(ORDER_SEQUENCE)
-        while not self._stop.is_set():
-            sym, side = ORDER_SEQUENCE[index]
-            if sym not in self._enabled:
-                await asyncio.sleep(0.25)
-                index = (index + 1) % len(ORDER_SEQUENCE)
-                _save_cycle_index(index)
-                continue
-            try:
-                await self._trade_sequence_pair(sym, side)
-                index = (index + 1) % len(ORDER_SEQUENCE)
-                _save_cycle_index(index)
-                await self._emit(
-                    f"{_now_str()} | Cycle Advance | {sym} complete | "
-                    f"Next={ORDER_SEQUENCE[index][0]}"
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                await self.log_error(sym, exc)
-                # Stay on this market. Never restart at BTC and never start a
-                # second market while this market's sequence is unresolved.
-                await asyncio.sleep(1.0)
 
     async def terminal_loop(self) -> None:
 
@@ -1738,34 +1274,28 @@ class PerpAutonomousBot:
     ) -> None:
 
         try:
+
             if initial_symbols:
                 await self.set_symbols(initial_symbols)
-
-            # Scan all eight markets before starting the normal cycle.
-            # Existing exposure/orders are reconciled first; the returned
-            # cursor determines which market runs next.
-            start_index = await self._recover_startup_state()
 
             control_task = asyncio.create_task(
                 self.web_control_loop(), name="web-pair-control"
             )
-            trading_task = asyncio.create_task(
-                self.sequential_trading_loop(start_index), name="sequential-trading"
-            )
             try:
                 await self.terminal_loop()
             finally:
-                self._stop.set()
-                for task in (control_task, trading_task):
-                    task.cancel()
-                for task in (control_task, trading_task):
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
+                control_task.cancel()
+                try:
+                    await control_task
+                except asyncio.CancelledError:
+                    pass
+
         finally:
+
             self._stop.set()
+
             await self.set_symbols([])
+
             self.client.close()
 
 
