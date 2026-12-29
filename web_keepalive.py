@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 import os
 import tempfile
 from pathlib import Path
@@ -6,6 +8,36 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = Path(__file__).resolve().parent
 LOG_FILE = BASE_DIR / "bot.log"
+EQUITY_FILE = BASE_DIR / "equity_state.json"
+
+def _compact_log_file():
+    """Keep only the newest 20 log lines on disk with bounded memory."""
+    try:
+        with open(LOG_FILE, "r+b") as f:
+            f.seek(0, 2)
+            pos = f.tell()
+            chunks = []
+            count = 0
+            while pos > 0 and count <= 20:
+                size = min(8192, pos)
+                pos -= size
+                f.seek(pos)
+                chunk = f.read(size)
+                chunks.insert(0, chunk)
+                count += chunk.count(bytes([10]))
+            lines = b"".join(chunks).splitlines(keepends=True)[-20:]
+            data = b"".join(lines)
+            f.seek(0)
+            f.write(data)
+            f.truncate()
+    except (FileNotFoundError, OSError):
+        pass
+
+def _log_compactor_loop():
+    while True:
+        _compact_log_file()
+        time.sleep(2)
+
 CONTROL_FILE = BASE_DIR / "pair-control.json"
 SYMBOLS = ["SUI","HYPE","DOGE","SOL","ZEC"]
 DEFAULT_ENABLED = ["SUI","HYPE","DOGE","SOL","ZEC"]
@@ -87,7 +119,7 @@ async function refreshLogs(){
  const root=$('logs');
  try{
   const r=await fetch('/logs?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
-  const raw=await r.text();const lines=raw.split(String.fromCharCode(10)).map(x=>x.replaceAll(String.fromCharCode(13),'')).filter(x=>x.trim()).slice(-300);
+  const raw=await r.text();const lines=raw.split(String.fromCharCode(10)).map(x=>x.replaceAll(String.fromCharCode(13),'')).filter(x=>x.trim()).slice(-20);
   root.replaceChildren();
   if(!lines.length){const e=document.createElement('div');e.className='empty';e.textContent='No log events yet. Waiting for bot.log...';root.append(e)}
   else{for(const line of lines)addLogLine(root,line);$('log-count').textContent=lines.length+' EVENTS';root.scrollTop=root.scrollHeight}
@@ -118,11 +150,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/logs"):
             try:
+                _compact_log_file()
                 with open(LOG_FILE, "rb") as f:
-                    f.seek(0, 2)
-                    size = f.tell()
-                    f.seek(max(0, size - 150000))
-                    data = f.read()
+                    data = b"".join(f.readlines()[-20:])
             except FileNotFoundError:
                 data = b""
             self.send_response(200)
@@ -136,19 +166,11 @@ class Handler(BaseHTTPRequestHandler):
             mode = "WAIT"
             updated = ""
             try:
-                with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
-                    f.seek(0, 2)
-                    size = f.tell()
-                    f.seek(max(0, size - 200000))
-                    lines = f.read().splitlines()
-                for line in reversed(lines):
-                    if line.startswith("EQUITY|"):
-                        parts = line.split("|", 3)
-                        if len(parts) >= 4:
-                            updated, raw_equity, mode = parts[1], parts[2], parts[3].upper()
-                            equity = float(raw_equity)
-                        break
-            except (FileNotFoundError, ValueError, OSError):
+                state = json.loads(EQUITY_FILE.read_text(encoding="utf-8"))
+                equity = float(state["equity"])
+                mode = str(state["mode"]).upper()
+                updated = str(state.get("updated", ""))
+            except (FileNotFoundError, ValueError, KeyError, TypeError, json.JSONDecodeError, OSError):
                 pass
             self._json(200, {"equity": equity, "mode": mode, "updated": updated})
         else:
@@ -188,5 +210,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 port = int(os.environ.get("PORT", "10000"))
+threading.Thread(target=_log_compactor_loop, daemon=True).start()
 server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
 server.serve_forever()
