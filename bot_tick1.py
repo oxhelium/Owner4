@@ -305,6 +305,7 @@ class PerpAutonomousBot:
                 old_mode = self._mode
                 self.equity = new_equity
                 self._mode = self._effective_mode()
+                await self._emit(f"EQUITY|{_now_str()}|{new_equity}|{self._mode}")
                 if self._mode != old_mode:
                     await self._emit(f"{_now_str()} | Equity Mode | {self._mode} | Equity ${new_equity}")
             except asyncio.CancelledError:
@@ -378,7 +379,7 @@ class PerpAutonomousBot:
         price = from_quote_unit(int(price_raw), self.cfg.quote_decimals)
         notional = quantity * price
         await self._emit(
-            f"MODIFY|{_now_str()}|{side}|{sym}|{price}|{notional:.2f}|{quantity}"
+            f"MODIFY|{_now_str()}|{self._effective_mode()}|{side}|{sym}|{price}|{notional:.2f}|{quantity}"
         )
 
     async def log_error(
