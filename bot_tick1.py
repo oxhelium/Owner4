@@ -945,7 +945,6 @@ class PerpAutonomousBot:
                     if active_orders:
 
                         order = active_orders[0]
-                        open_side = bool(getattr(order, "is_long", open_side))
 
                         oid = int(
                             getattr(order, "order_id")
