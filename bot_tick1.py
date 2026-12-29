@@ -354,15 +354,15 @@ class PerpAutonomousBot:
         sym: str,
         is_long: bool,
         price_raw: int,
+        size_raw: int,
     ) -> None:
-        side = "Long" if is_long else "Short"
-
-        price_str = str(
-            from_quote_unit(price_raw, self.cfg.quote_decimals)
-        )
-
+        side = "LONG" if is_long else "SHORT"
+        spec = self._get_spec(sym)
+        quantity = from_base_unit(int(size_raw), spec.base_decimals)
+        price = from_quote_unit(int(price_raw), self.cfg.quote_decimals)
+        notional = quantity * price
         await self._emit(
-            f"{_now_str()} | Close | {sym} | {side} | {price_str}"
+            f"CLOSE|{_now_str()}|{self._effective_mode()}|{side}|{sym}|{price}|{notional:.2f}|{quantity}"
         )
 
     async def log_modify(
@@ -781,6 +781,7 @@ class PerpAutonomousBot:
                 sym,
                 is_long,
                 int(price_raw),
+                int(size_raw),
             )
 
         else:
