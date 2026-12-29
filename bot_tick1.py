@@ -338,15 +338,15 @@ class PerpAutonomousBot:
         sym: str,
         is_long: bool,
         price_raw: int,
+        size_raw: int,
     ) -> None:
-        side = "Long" if is_long else "Short"
-
-        price_str = str(
-            from_quote_unit(price_raw, self.cfg.quote_decimals)
-        )
-
+        side = "LONG" if is_long else "SHORT"
+        spec = self._get_spec(sym)
+        quantity = from_base_unit(int(size_raw), spec.base_decimals)
+        price = from_quote_unit(int(price_raw), self.cfg.quote_decimals)
+        notional = quantity * price
         await self._emit(
-            f"{_now_str()} | Open | {sym} | {side} | {price_str}"
+            f"OPEN|{_now_str()}|{self._effective_mode()}|{side}|{sym}|{price}|{notional:.2f}|{quantity}"
         )
 
     async def log_close(
@@ -370,15 +370,15 @@ class PerpAutonomousBot:
         sym: str,
         is_long: bool,
         price_raw: int,
+        size_raw: int,
     ) -> None:
-        side = "Long" if is_long else "Short"
-
-        price_str = str(
-            from_quote_unit(price_raw, self.cfg.quote_decimals)
-        )
-
+        side = "LONG" if is_long else "SHORT"
+        spec = self._get_spec(sym)
+        quantity = from_base_unit(int(size_raw), spec.base_decimals)
+        price = from_quote_unit(int(price_raw), self.cfg.quote_decimals)
+        notional = quantity * price
         await self._emit(
-            f"{_now_str()} | Modify | {sym} | {side} | {price_str}"
+            f"MODIFY|{_now_str()}|{side}|{sym}|{price}|{notional:.2f}|{quantity}"
         )
 
     async def log_error(
@@ -387,7 +387,7 @@ class PerpAutonomousBot:
         exc: Exception,
     ) -> None:
         await self._emit(
-            f"{_now_str()} | Error | {sym} | {_short_err(exc)}"
+            f"ERROR|{_now_str()}|{_short_err(exc)}"
         )
 
     def _resolve_mid(self, symbol: str) -> int:
@@ -791,6 +791,7 @@ class PerpAutonomousBot:
                 sym,
                 is_long,
                 int(price_raw),
+                int(size_raw),
             )
             if self._effective_mode() == "LOW":
                 self._low_side_map[sym] = not is_long
@@ -855,6 +856,7 @@ class PerpAutonomousBot:
             sym,
             is_long,
             int(new_price_raw),
+            int(remaining_size_raw),
         )
 
     async def _cancel_order(
