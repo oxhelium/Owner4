@@ -80,7 +80,7 @@ def _load_dotenv_if_present() -> None:
             os.environ[k] = v
 
 
-def _load_sdk_components() -> tuple[Any, Any, Any, Any, Any]:
+def _load_sdk_components() -> tuple[Any, Any, Any, Any, Any, Any]:
     here = Path(__file__).resolve().parent
 
     search_paths = [
@@ -103,9 +103,11 @@ def _load_sdk_components() -> tuple[Any, Any, Any, Any, Any]:
         try:
             client_mod = importlib.import_module(f"{base}client")
             units_mod = importlib.import_module(f"{base}units")
+            api_mod = importlib.import_module(f"{base}api")
 
             return (
                 client_mod.ChainClient,
+                api_mod.ApiClient,
                 units_mod.from_base_unit,
                 units_mod.from_quote_unit,
                 units_mod.to_base_unit,
@@ -124,6 +126,7 @@ _load_dotenv_if_present()
 
 (
     ChainClient,
+    ApiClient,
     from_base_unit,
     from_quote_unit,
     to_base_unit,
@@ -235,6 +238,10 @@ class PerpAutonomousBot:
             subaccount=cfg.subaccount,
             net=cfg.net,
         )
+        self.account_api = ApiClient(net=cfg.net, private_key=cfg.private_key)
+        self.equity: Optional[Decimal] = None
+        self._mode = "UNKNOWN"
+        self._mode_lock = asyncio.Lock()
 
         self._specs: Dict[str, MarketSpecCache] = {}
         self._enabled: Set[str] = set()
@@ -244,8 +251,76 @@ class PerpAutonomousBot:
         self._open_side_map: Dict[str, bool] = {}
 
         self._stop = asyncio.Event()
+        self._equity_task: Optional[asyncio.Task] = None
         self._ctrl_lock = asyncio.Lock()
         self._io_lock = asyncio.Lock()
+
+    @staticmethod
+    def _extract_equity(payload: Any) -> Decimal:
+        if isinstance(payload, dict) and "data" in payload:
+            payload = payload["data"]
+        if not isinstance(payload, dict):
+            raise ValueError("Portfolio response is not an object")
+        for key in ("accountEquity", "account_equity", "equity"):
+            if payload.get(key) not in (None, ""):
+                return Decimal(str(payload[key]))
+        aliases = {
+            "deposits": ("deposits", "totalDeposits", "depositValue"),
+            "borrows": ("borrows", "totalBorrows", "borrowValue"),
+            "unsettled_pnl": ("unsettledPnl", "unsettled_pnl", "unrealizedPnl"),
+            "funding": ("funding", "fundingPayment", "pendingFunding"),
+        }
+        found: Dict[str, Decimal] = {}
+        for target, keys in aliases.items():
+            key = next((k for k in keys if k in payload and payload[k] is not None), None)
+            if key is None:
+                raise ValueError(f"Portfolio lacks explicit accountEquity and required {target} field")
+            found[target] = Decimal(str(payload[key]))
+        return found["deposits"] - found["borrows"] + found["unsettled_pnl"] + found["funding"]
+
+    def _effective_mode(self) -> str:
+        if self.equity is None:
+            return "WAIT"
+        return "LOW" if self.equity < Decimal("500") else "HIGH"
+
+    def _effective_symbols(self) -> Set[str]:
+        if self._effective_mode() == "LOW":
+            return {"SOL", "BTC", "ETH", "GOLD"}
+        return set(self._enabled)
+
+    async def _equity_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                response = await asyncio.to_thread(
+                    self.account_api.v1.account.subaccount_portfolio,
+                    address=self.cfg.subaccount,
+                )
+                new_equity = self._extract_equity(response)
+                if new_equity < 0:
+                    raise ValueError("Negative account equity returned")
+                old_mode = self._mode
+                self.equity = new_equity
+                self._mode = self._effective_mode()
+                if self._mode != old_mode:
+                    async with self._mode_lock:
+                        self._open_side_map.update({"SOL": True, "BTC": True, "ETH": False, "GOLD": False})
+                    await self._emit(f"{_now_str()} | Equity Mode | {self._mode} | Equity ${new_equity}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self.log_error("ACCOUNT", exc)
+                self.equity = None
+                self._mode = "WAIT"
+            await asyncio.sleep(5.0)
+
+    def _mode_price_raw(self, mark_raw: int, sym: str, is_long: bool, is_close: bool) -> int:
+        spec = self._get_spec(sym)
+        tick = max(1, spec.tick_size_raw)
+        if is_long:
+            mark_tick = (int(mark_raw) // tick) * tick
+            return max(tick, mark_tick - (tick if is_close else 2 * tick))
+        mark_tick = ((int(mark_raw) + tick - 1) // tick) * tick
+        return mark_tick + (tick if is_close else 2 * tick)
 
     def _next_initial_side(self, sym: str) -> bool:
         sym = sym.upper()
@@ -522,7 +597,12 @@ class PerpAutonomousBot:
         if mark_dec <= 0:
             return spec.min_order_size_raw
 
-        notional = self._random_entry_notional()
+        if self._effective_mode() == "LOW":
+            if self.equity is None:
+                raise ValueError("Equity unavailable; refusing new entry")
+            notional = self.equity * Decimal(25) * Decimal("0.90") / Decimal(4)
+        else:
+            notional = self._random_entry_notional()
 
         b_scale = Decimal(10) ** -spec.base_decimals
 
@@ -678,7 +758,8 @@ class PerpAutonomousBot:
             price=int(price_raw),
             take_profit=None,
             stop_loss=None,
-            post_only=1,
+            reduce_only=bool(is_close_order),
+            post_only=0 if self._effective_mode() == "LOW" else 1,
         )
 
         oid = self._extract_order_id(res)
@@ -738,7 +819,8 @@ class PerpAutonomousBot:
                 new_total_quantity=None,
                 take_profit=None,
                 stop_loss=None,
-                post_only=1,
+                reduce_only=bool(is_close_order),
+                post_only=0 if self._effective_mode() == "LOW" else 1,
             )
 
         except Exception as exc:
@@ -800,7 +882,7 @@ class PerpAutonomousBot:
 
     async def _symbol_loop(self, sym: str) -> None:
 
-        while not self._stop.is_set() and sym in self._enabled:
+        while not self._stop.is_set():
 
             try:
 
@@ -835,15 +917,17 @@ class PerpAutonomousBot:
 
                     close_is_long = not pos_is_long
 
-                    expected_close_price = self._tick1_price_raw(
-                        sym=sym,
-                        best_bid_raw=best_bid_raw,
-                        best_ask_raw=best_ask_raw,
-                        is_long=close_is_long,
-                        is_close_order=True,
-                        entry_price_raw=(
-                            entry_raw if entry_raw > 0 else None
-                        ),
+                    expected_close_price = (
+                        self._mode_price_raw(mark_raw, sym, close_is_long, True)
+                        if self._effective_mode() == "LOW"
+                        else self._tick1_price_raw(
+                            sym=sym,
+                            best_bid_raw=best_bid_raw,
+                            best_ask_raw=best_ask_raw,
+                            is_long=close_is_long,
+                            is_close_order=True,
+                            entry_price_raw=(entry_raw if entry_raw > 0 else None),
+                        )
                     )
 
                     if active_orders:
@@ -908,9 +992,20 @@ class PerpAutonomousBot:
 
                     self._entry_price_raw.pop(sym, None)
 
+                    mode = self._effective_mode()
+                    if mode == "WAIT":
+                        await asyncio.sleep(self.cfg.poll_interval_sec)
+                        continue
+                    allowed = sym in self._effective_symbols()
                     open_side = self._next_initial_side(sym)
 
                     if active_orders:
+
+                        if not allowed:
+                            for stale in active_orders:
+                                await self._cancel_order(sym, spec.market_id, int(getattr(stale, "order_id")))
+                            await asyncio.sleep(self.cfg.poll_interval_sec)
+                            continue
 
                         order = active_orders[0]
 
@@ -959,12 +1054,16 @@ class PerpAutonomousBot:
 
                             continue
 
-                        expected_open_price = self._tick1_price_raw(
-                            sym=sym,
-                            best_bid_raw=best_bid_raw,
-                            best_ask_raw=best_ask_raw,
-                            is_long=open_side,
-                            is_close_order=False,
+                        expected_open_price = (
+                            self._mode_price_raw(mark_raw, sym, open_side, False)
+                            if mode == "LOW"
+                            else self._tick1_price_raw(
+                                sym=sym,
+                                best_bid_raw=best_bid_raw,
+                                best_ask_raw=best_ask_raw,
+                                is_long=open_side,
+                                is_close_order=False,
+                            )
                         )
 
                         prev = self._tracked.get(sym)
@@ -999,6 +1098,10 @@ class PerpAutonomousBot:
 
                     else:
 
+                        if not allowed:
+                            await asyncio.sleep(self.cfg.poll_interval_sec)
+                            continue
+
                         self._tracked.pop(sym, None)
 
                         open_sz = self._open_size_raw(
@@ -1006,12 +1109,16 @@ class PerpAutonomousBot:
                             sym,
                         )
 
-                        open_pr = self._tick1_price_raw(
-                            sym=sym,
-                            best_bid_raw=best_bid_raw,
-                            best_ask_raw=best_ask_raw,
-                            is_long=open_side,
-                            is_close_order=False,
+                        open_pr = (
+                            self._mode_price_raw(mark_raw, sym, open_side, False)
+                            if mode == "LOW"
+                            else self._tick1_price_raw(
+                                sym=sym,
+                                best_bid_raw=best_bid_raw,
+                                best_ask_raw=best_ask_raw,
+                                is_long=open_side,
+                                is_close_order=False,
+                            )
                         )
 
                         await self._submit_limit_maker(
@@ -1054,22 +1161,9 @@ class PerpAutonomousBot:
         )
 
     async def _disable_locked(self, sym: str) -> None:
-
         self._enabled.discard(sym)
-
-        self._tracked.pop(sym, None)
-
-        task = self._tasks.pop(sym, None)
-
-        if task is not None and not task.done():
-
-            task.cancel()
-
-            try:
-                await task
-
-            except asyncio.CancelledError:
-                pass
+        # Keep the market worker alive: it must continue managing and closing
+        # existing positions even when new entries are disabled.
 
     async def enable_symbols(
         self,
@@ -1277,6 +1371,12 @@ class PerpAutonomousBot:
 
             if initial_symbols:
                 await self.set_symbols(initial_symbols)
+            # Start all eight workers so disabled markets still manage exits.
+            for sym in sorted(SUPPORTED_SYMBOLS):
+                if sym not in self._tasks or self._tasks[sym].done():
+                    await asyncio.to_thread(self._get_spec, sym)
+                    self._tasks[sym] = asyncio.create_task(self._symbol_loop(sym), name=f"perp-{sym}")
+            self._equity_task = asyncio.create_task(self._equity_loop(), name="account-equity-loop")
 
             control_task = asyncio.create_task(
                 self.web_control_loop(), name="web-pair-control"
@@ -1293,10 +1393,14 @@ class PerpAutonomousBot:
         finally:
 
             self._stop.set()
-
-            await self.set_symbols([])
-
+            for task in list(self._tasks.values()):
+                if not task.done():
+                    task.cancel()
+            if self._equity_task is not None and not self._equity_task.done():
+                self._equity_task.cancel()
+            await asyncio.gather(*self._tasks.values(), *([self._equity_task] if self._equity_task else []), return_exceptions=True)
             self.client.close()
+            self.account_api.close()
 
 
 if __name__ == "__main__":
