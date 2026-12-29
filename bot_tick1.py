@@ -311,8 +311,7 @@ class PerpAutonomousBot:
                 raise
             except Exception as exc:
                 await self.log_error("ACCOUNT", exc)
-                self.equity = None
-                self._mode = "WAIT"
+                # Keep the last valid equity/mode during a transient API failure.
             await asyncio.sleep(5.0)
 
     def _mode_price_raw(self, mark_raw: int, sym: str, is_long: bool, is_close: bool) -> int:
@@ -946,6 +945,7 @@ class PerpAutonomousBot:
                     if active_orders:
 
                         order = active_orders[0]
+                        open_side = bool(getattr(order, "is_long", open_side))
 
                         oid = int(
                             getattr(order, "order_id")
@@ -1071,6 +1071,12 @@ class PerpAutonomousBot:
 
                             continue
 
+                        desired_remaining = (
+                            self._open_size_raw(mark_raw, sym)
+                            if mode == "LOW" and filled_raw == 0
+                            else rem_raw
+                        )
+
                         expected_open_price = (
                             self._mode_price_raw(mark_raw, sym, open_side, False)
                             if mode == "LOW"
@@ -1091,7 +1097,7 @@ class PerpAutonomousBot:
                             else -1
                         )
 
-                        if expected_open_price != last_price:
+                        if expected_open_price != last_price or desired_remaining != rem_raw:
 
                             if filled_raw > 0 and rem_raw > 0:
 
@@ -1109,7 +1115,7 @@ class PerpAutonomousBot:
                                 order_id=oid,
                                 is_long=open_side,
                                 new_price_raw=expected_open_price,
-                                remaining_size_raw=rem_raw,
+                                remaining_size_raw=desired_remaining,
                                 is_close_order=False,
                             )
 
