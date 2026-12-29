@@ -199,7 +199,7 @@ server.serve_forever()
  else{row.classList.add('log-other');row.textContent=line;}
  root.appendChild(row);
 }
-async function refreshLogs(){try{const r=await fetch('/logs?t='+Date.now());const raw=await r.text();const root=document.getElementById('logs');root.replaceChildren();raw.split(/\\r?\\n/).filter(Boolean).slice(-500).forEach(line=>addLogLine(root,line));}catch(e){}}
+async function refreshLogs(){try{const r=await fetch('/logs?t='+Date.now());const raw=await r.text();const root=document.getElementById('logs');root.replaceChildren();raw.split(/\r?\n/).filter(Boolean).slice(-500).forEach(line=>addLogLine(root,line));}catch(e){}}
 loadStatus();refreshLogs();setInterval(loadStatus,2000);setInterval(refreshLogs,2000);
 </script></body></html>"""
 
