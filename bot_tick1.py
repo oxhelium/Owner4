@@ -104,10 +104,13 @@ def _load_sdk_components() -> tuple[Any, Any, Any, Any, Any, Any]:
             client_mod = importlib.import_module(f"{base}client")
             units_mod = importlib.import_module(f"{base}units")
             api_mod = importlib.import_module(f"{base}api")
+            api_client_cls = getattr(api_mod, "ApiClient", None)
+            if api_client_cls is None:
+                continue
 
             return (
                 client_mod.ChainClient,
-                api_mod.ApiClient,
+                api_client_cls,
                 units_mod.from_base_unit,
                 units_mod.from_quote_unit,
                 units_mod.to_base_unit,
@@ -242,6 +245,7 @@ class PerpAutonomousBot:
         self.equity: Optional[Decimal] = None
         self._mode = "UNKNOWN"
         self._mode_lock = asyncio.Lock()
+        self._low_side_map: Dict[str, bool] = {"SOL": True, "BTC": True, "ETH": False, "GOLD": False}
 
         self._specs: Dict[str, MarketSpecCache] = {}
         self._enabled: Set[str] = set()
@@ -302,8 +306,6 @@ class PerpAutonomousBot:
                 self.equity = new_equity
                 self._mode = self._effective_mode()
                 if self._mode != old_mode:
-                    async with self._mode_lock:
-                        self._open_side_map.update({"SOL": True, "BTC": True, "ETH": False, "GOLD": False})
                     await self._emit(f"{_now_str()} | Equity Mode | {self._mode} | Equity ${new_equity}")
             except asyncio.CancelledError:
                 raise
@@ -758,7 +760,7 @@ class PerpAutonomousBot:
             price=int(price_raw),
             take_profit=None,
             stop_loss=None,
-            reduce_only=bool(is_close_order),
+            reduce_only=bool(is_close_order and self._effective_mode() == "LOW"),
             post_only=0 if self._effective_mode() == "LOW" else 1,
         )
 
@@ -791,6 +793,8 @@ class PerpAutonomousBot:
                 is_long,
                 int(price_raw),
             )
+            if self._effective_mode() == "LOW":
+                self._low_side_map[sym] = not is_long
 
     async def _atomic_modify_maker(
         self,
@@ -819,7 +823,7 @@ class PerpAutonomousBot:
                 new_total_quantity=None,
                 take_profit=None,
                 stop_loss=None,
-                reduce_only=bool(is_close_order),
+                reduce_only=bool(is_close_order and self._effective_mode() == "LOW"),
                 post_only=0 if self._effective_mode() == "LOW" else 1,
             )
 
@@ -899,6 +903,15 @@ class PerpAutonomousBot:
                 )
 
                 if active_pos is not None:
+
+                    if self._effective_mode() == "LOW":
+                        entry_remainders = [o for o in active_orders if bool(getattr(o, "is_long", False)) == bool(active_pos[1])]
+                        if entry_remainders:
+                            for pending_entry in entry_remainders:
+                                await self._cancel_order(sym, spec.market_id, int(getattr(pending_entry, "order_id")))
+                            await asyncio.sleep(self.cfg.poll_interval_sec)
+                            continue
+                        active_orders = [o for o in active_orders if bool(getattr(o, "is_long", False)) != bool(active_pos[1])]
 
                     (
                         pos_size_raw,
@@ -997,7 +1010,11 @@ class PerpAutonomousBot:
                         await asyncio.sleep(self.cfg.poll_interval_sec)
                         continue
                     allowed = sym in self._effective_symbols()
-                    open_side = self._next_initial_side(sym)
+                    open_side = (
+                        self._low_side_map.setdefault(sym, sym in {"SOL", "BTC"})
+                        if mode == "LOW"
+                        else self._next_initial_side(sym)
+                    )
 
                     if active_orders:
 
@@ -1155,10 +1172,12 @@ class PerpAutonomousBot:
             sym,
         )
 
-        self._tasks[sym] = asyncio.create_task(
-            self._symbol_loop(sym),
-            name=f"perp-{sym}",
-        )
+        task = self._tasks.get(sym)
+        if task is None or task.done():
+            self._tasks[sym] = asyncio.create_task(
+                self._symbol_loop(sym),
+                name=f"perp-{sym}",
+            )
 
     async def _disable_locked(self, sym: str) -> None:
         self._enabled.discard(sym)
@@ -1400,7 +1419,6 @@ class PerpAutonomousBot:
                 self._equity_task.cancel()
             await asyncio.gather(*self._tasks.values(), *([self._equity_task] if self._equity_task else []), return_exceptions=True)
             self.client.close()
-            self.account_api.close()
 
 
 if __name__ == "__main__":
