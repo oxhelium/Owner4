@@ -10,7 +10,7 @@ CONTROL_FILE = BASE_DIR / "pair-control.json"
 SYMBOLS = ["SUI","HYPE","DOGE","SOL","ZEC"]
 DEFAULT_ENABLED = ["SUI","HYPE","DOGE","SOL","ZEC"]
 
-PAGE = b"""<!doctype html>
+PAGE = """<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#07110d"><title>DeepX Live Control</title>
@@ -84,6 +84,7 @@ function addLogLine(root,line){
 async function refreshLogs(){const root=$('logs');try{const r=await fetch('/logs?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const raw=await r.text();const lines=raw.split(String.fromCharCode(10)).map(x=>x.replaceAll(String.fromCharCode(13),'')).filter(x=>x.trim()).slice(-300);root.replaceChildren();if(!lines.length){const e=document.createElement('div');e.className='empty';e.textContent='No log events yet. Waiting for bot.log...';root.append(e)}else{for(const line of lines)addLogLine(root,line);$('log-count').textContent=lines.length+' EVENTS';root.scrollTop=root.scrollHeight}}catch(e){root.textContent='Unable to load host logs: '+e.message}}
 loadStatus();refreshLogs();setInterval(loadStatus,4000);setInterval(refreshLogs,2500);
 </script></body></html>"""
+PAGE_BYTES = PAGE.encode("utf-8")
 
 class Handler(BaseHTTPRequestHandler):
     def _json(self, status, payload):
@@ -125,9 +126,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(PAGE)))
+            self.send_header("Content-Length", str(len(PAGE_BYTES)))
             self.end_headers()
-            self.wfile.write(PAGE)
+            self.wfile.write(PAGE_BYTES)
 
     def do_POST(self):
         if self.path != "/api/pairs":
