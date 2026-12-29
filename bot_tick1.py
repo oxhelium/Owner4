@@ -332,6 +332,13 @@ class PerpAutonomousBot:
 
     async def _emit(self, line: str) -> None:
         async with self._io_lock:
+            if line.startswith("EQUITY|"):
+                try:
+                    parts = line.split("|", 3)
+                    state = {"updated": parts[1], "equity": float(parts[2]), "mode": parts[3].upper()}
+                    Path("equity_state.json").write_text(json.dumps(state), encoding="utf-8")
+                except (IndexError, ValueError, OSError):
+                    pass
             print(line, flush=True)
 
     async def log_open(
