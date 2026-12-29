@@ -24,12 +24,27 @@ h1{font-size:18px;letter-spacing:.08em;margin:0}.sub{color:var(--muted);font-siz
 .panel{background:linear-gradient(145deg,rgba(14,28,20,.97),rgba(7,14,10,.98));border:1px solid var(--line);border-radius:16px;box-shadow:0 12px 34px #0008;overflow:hidden;margin-bottom:14px}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid #1a3023}
 .panel-title{font-size:12px;font-weight:800;letter-spacing:.13em}.hint{font-size:11px;color:var(--muted)}
-#pairs{padding:12px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.pair{display:flex;align-items:center;justify-content:space-between;padding:11px 12px;border:1px solid #203a2b;border-radius:11px;background:#0a1710}
-.pair-name{font-weight:800;letter-spacing:.08em}
-button{border:1px solid #315d43;border-radius:8px;background:#10271a;color:#ccebd8;padding:7px 12px;font:inherit;font-size:11px;font-weight:700;cursor:pointer}
-button.on{background:#0b5633;border-color:#1a9b5c;color:#fff}
-#status{padding:0 14px 13px;color:#9db9a7;font-size:12px}
+.equity-panel{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 20px}
+.equity-label{font-size:10px;color:var(--muted);letter-spacing:.16em;font-weight:800}
+.equity-value{font-size:clamp(25px,5vw,36px);font-weight:900;letter-spacing:-.04em;margin-top:3px;font-variant-numeric:tabular-nums}
+.mode-pill{min-width:94px;text-align:center;padding:10px 17px;border:1px solid currentColor;border-radius:12px;font-size:17px;font-weight:950;letter-spacing:.12em;background:#101a14}
+.mode-high{color:#20e68a;box-shadow:0 0 22px #20e68a18}
+.mode-low{color:#ff626d;box-shadow:0 0 22px #ff626d18}
+.mode-wait{color:#ffd45c}
+.log-card{display:grid;grid-template-columns:112px 82px 68px 70px 82px minmax(0,1fr);align-items:center;gap:9px;padding:12px 14px;border:1px solid #26382d;border-radius:12px;background:linear-gradient(110deg,#0d1811,#09120d);min-width:0;box-shadow:inset 0 1px #ffffff08}
+.log-open-long{color:var(--green);border-left:3px solid var(--green)}
+.log-open-short{color:var(--blue);border-left:3px solid var(--blue)}
+.log-close{color:#00e5ff;border-left:3px solid #00e5ff}
+.log-modify{color:var(--yellow);border-left:3px solid var(--yellow)}
+.log-error{color:var(--red);border-left:3px solid var(--red)}
+.log-other{color:#b8c8bd;border-left:3px solid #617469}
+.log-time,.log-mode,.log-side,.log-kind{font-size:10px;font-weight:800;white-space:nowrap;font-variant-numeric:tabular-nums}
+.log-kind{letter-spacing:.08em}.log-symbol{font-size:12px;font-weight:950;letter-spacing:.06em;white-space:nowrap}
+.log-data{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;font-size:11px;font-variant-numeric:tabular-nums;min-width:0}
+.metric{display:flex;flex-direction:column;gap:2px;min-width:0}.metric span{opacity:.62;font-size:8px;letter-spacing:.12em;font-weight:800}.metric b{font-size:11px;font-weight:850;overflow-wrap:anywhere}
+.log-message{grid-column:1/-1;font-size:11px;overflow-wrap:anywhere;opacity:.9}
+.empty{padding:34px 12px;text-align:center;color:#789181;font-size:12px}
+@media(max-width:650px){body{padding:10px}.top{margin-bottom:10px}h1{font-size:15px}.equity-panel{padding:14px}.log-card{grid-template-columns:1fr 1fr 1fr;gap:8px;padding:11px}.log-time{grid-column:1}.log-kind{grid-column:2}.log-mode{grid-column:3;text-align:right}.log-side{grid-column:1}.log-symbol{grid-column:2/-1}.log-data{grid-column:1/-1;gap:8px}.log-message{grid-column:1/-1}}
 .log-head-right{display:flex;align-items:center;gap:10px}#log-count{color:#8da99a;font-size:11px;font-variant-numeric:tabular-nums}
 #logs{padding:10px;display:flex;flex-direction:column;gap:7px;min-height:150px;max-height:65vh;overflow:auto;scrollbar-width:thin;scrollbar-color:#315a41 #09110c}
 .log-card{display:grid;grid-template-columns:minmax(95px,auto) auto minmax(60px,auto) minmax(0,1fr);align-items:center;gap:10px;padding:10px 12px;border:1px solid #26382d;border-left:4px solid #617469;border-radius:10px;background:#0a120d;min-width:0;box-sizing:border-box}
@@ -47,42 +62,56 @@ button.on{background:#0b5633;border-color:#1a9b5c;color:#fff}
 @media(max-width:560px){body{padding:10px}.top{margin-bottom:10px}h1{font-size:15px}#pairs{gap:6px;padding:9px}.pair{padding:9px}.log-card{grid-template-columns:minmax(0,1fr) auto;gap:7px;padding:9px}.log-time{grid-column:1/-1}.log-tags{grid-column:1}.log-symbol{grid-column:2;grid-row:2}.log-data{grid-column:1/-1;justify-content:flex-start;gap:11px}.log-message{grid-column:1/-1}}
 </style></head><body><main class="wrap">
 <header class="top"><div class="brand"><div class="mark">DX</div><div><h1>DEEPX CONTROL</h1><div class="sub">Live execution console</div></div></div><div class="live"><i class="pulse"></i><span>LIVE HOST LOG</span></div></header>
-<section class="panel"><div class="panel-head"><div class="panel-title">MARKET CONTROL</div><div class="hint">Tap ON / OFF to change</div></div><div id="pairs"></div><div id="status">Connecting to host...</div></section>
-<section class="panel"><div class="panel-head"><div><div class="panel-title">LIVE ACTIVITY</div><div class="hint">OPEN / CLOSE / MODIFY / ERROR</div></div><div class="log-head-right"><span class="pulse"></span><span id="log-count">0 EVENTS</span></div></div><div id="logs"><div class="empty">Waiting for host logs...</div></div></section>
+<section class="panel"><div class="equity-panel"><div><div class="equity-label">LIVE ACCOUNT EQUITY</div><div class="equity-value" id="equity-value">—</div><div class="hint" id="equity-updated">Waiting for account data</div></div><div class="mode-pill mode-wait" id="mode-pill">WAIT</div></div></section>
+<section class="panel"><div class="panel-head"><div><div class="panel-title">LIVE ACTIVITY</div><div class="hint">ONE FORMAT · LIVE EXECUTION EVENTS</div></div><div class="log-head-right"><span class="pulse"></span><span id="log-count">0 EVENTS</span></div></div><div id="logs"><div class="empty">Waiting for host logs...</div></div></section>
 </main><script>
-const symbols=["SUI","HYPE","DOGE","SOL","ZEC"];let enabled=[];const $=id=>document.getElementById(id);
-function draw(){const root=$('pairs');root.replaceChildren();for(const s of symbols){const on=enabled.includes(s);const d=document.createElement('div');d.className='pair';const name=document.createElement('span');name.className='pair-name';name.textContent=s;const b=document.createElement('button');b.textContent=on?'ON':'OFF';b.className=on?'on':'';b.addEventListener('click',()=>toggle(s,!on));d.append(name,b);root.append(d)}$('status').textContent='ACTIVE MARKETS: '+(enabled.join(' / ')||'NONE')}
-async function loadStatus(){try{const r=await fetch('/api/status?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();enabled=Array.isArray(j.enabled)?j.enabled:[];draw()}catch(e){$('status').textContent='HOST STATUS UNAVAILABLE / '+e.message}}
-async function toggle(s,on){const next=new Set(enabled);if(on)next.add(s);else next.delete(s);try{const r=await fetch('/api/pairs',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:[...next]})});if(!r.ok)throw Error('HTTP '+r.status);await loadStatus()}catch(e){$('status').textContent='UPDATE FAILED / '+e.message}}
-function cell(parent,label,value){const d=document.createElement('div');d.className='metric';const l=document.createElement('span');l.textContent=label;const v=document.createElement('b');v.textContent=value;d.append(l,v);parent.append(d)}
+const $=id=>document.getElementById(id);
+async function loadOverview(){
+ try{
+  const r=await fetch('/api/overview?ts='+Date.now(),{cache:'no-store'});
+  if(!r.ok)throw Error('HTTP '+r.status);
+  const j=await r.json();
+  $('equity-value').textContent=j.equity===null?'—':'$'+Number(j.equity).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:4});
+  const mode=(j.mode||'WAIT').toUpperCase();
+  const pill=$('mode-pill');pill.textContent=mode;pill.className='mode-pill '+(mode==='HIGH'?'mode-high':mode==='LOW'?'mode-low':'mode-wait');
+  $('equity-updated').textContent=j.updated?'UPDATED '+j.updated:'Waiting for account data';
+ }catch(e){$('equity-updated').textContent='ACCOUNT DATA UNAVAILABLE · '+e.message}
+}
+function cell(parent,label,value){const d=document.createElement('div');d.className='metric';const l=document.createElement('span');l.textContent=label;const v=document.createElement('b');v.textContent=value??'—';d.append(l,v);parent.append(d)}
 function addLogLine(root,line){
- const p=line.split('|');const kind=(p[0]||'').trim().toUpperCase();const row=document.createElement('article');row.className='log-card';
+ const p=line.split('|'),kind=(p[0]||'').trim().toUpperCase();
+ const row=document.createElement('article');row.className='log-card';
  const time=document.createElement('div');time.className='log-time';
- const tags=document.createElement('div');tags.className='log-tags';
+ const event=document.createElement('div');event.className='log-kind';
+ const mode=document.createElement('div');mode.className='log-mode';
+ const side=document.createElement('div');side.className='log-side';
  const symbol=document.createElement('div');symbol.className='log-symbol';
  const data=document.createElement('div');data.className='log-data';
- let stamp='',tag1='',tag2='',sym='—',metrics=[];
- if((kind==='OPEN'||kind==='CLOSE')&&p.length>=8){
-   stamp=p[1]||'';tag1=p[2]||'';tag2=(p[3]||'').trim().toUpperCase();sym=p[4]||'—';
-   metrics=[['PRICE',p[5]],['NOTIONAL','$'+p[6]],['QTY',p[7]]];
-   row.classList.add(kind==='OPEN'?(tag2==='LONG'?'log-open-long':'log-open-short'):'log-close');
- }else if(kind==='MODIFY'&&p.length>=7){
-   stamp=p[1]||'';tag1='MODIFY';tag2=(p[2]||'').trim().toUpperCase();sym=p[3]||'—';
-   metrics=[['PRICE',p[4]],['NOTIONAL','$'+p[5]],['QTY',p[6]]];row.classList.add('log-modify');
- }else if(kind==='ERROR'&&p.length>=3){
-   stamp=p[1]||'';tag1='ERROR';sym='SYSTEM';metrics=[['MESSAGE',p.slice(2).join('|')]];row.classList.add('log-error');
- }else{
-   tag1='LOG';sym='—';metrics=[['MESSAGE',line]];row.classList.add('log-other');
- }
- time.textContent=stamp;
- const t1=document.createElement('span');t1.className='tag';t1.textContent=tag1;tags.append(t1);
- if(tag2){const t2=document.createElement('span');t2.className='tag';t2.textContent=tag2;tags.append(t2)}
- symbol.textContent=sym;
- for(const item of metrics)cell(data,item[0],item[1]??'');
- row.append(time,tags,symbol,data);root.append(row);
+ let stamp='',m='—',s='—',sym='—',price='—',notional='—',qty='—',message='';
+ if(['OPEN','CLOSE','MODIFY'].includes(kind)){
+  if(kind==='MODIFY'&&p.length>=7){stamp=p[1]||'';m=p[2]||'—';s=p[3]||'—';sym=p[4]||'—';price=p[5]||'—';notional=p[6]||'—';qty=p[7]||'—';}
+  else {stamp=p[1]||'';m=p[2]||'—';s=p[3]||'—';sym=p[4]||'—';price=p[5]||'—';notional=p[6]||'—';qty=p[7]||'—';}
+  row.classList.add(kind==='OPEN'?(s.toUpperCase()==='LONG'?'log-open-long':'log-open-short'):kind==='CLOSE'?'log-close':'log-modify');
+ }else if(kind==='ERROR'){
+  stamp=p[1]||'';message=p.slice(2).join('|');sym=p[2]&&p[2].includes('ACCOUNT')?'ACCOUNT':'SYSTEM';row.classList.add('log-error');
+ }else{message=line;row.classList.add('log-other')}
+ time.textContent=stamp;event.textContent=kind||'LOG';mode.textContent=m;side.textContent=s;symbol.textContent=sym;
+ cell(data,'PRICE',price);cell(data,'NOTIONAL',notional==='—'?'—':'$'+notional);cell(data,'QTY',qty);
+ row.append(time,event,mode,side,symbol,data);
+ if(message){const msg=document.createElement('div');msg.className='log-message';msg.textContent=message;row.append(msg)}
+ root.append(row);
 }
-async function refreshLogs(){const root=$('logs');try{const r=await fetch('/logs?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const raw=await r.text();const lines=raw.split(String.fromCharCode(10)).map(x=>x.replaceAll(String.fromCharCode(13),'')).filter(x=>x.trim()).slice(-300);root.replaceChildren();if(!lines.length){const e=document.createElement('div');e.className='empty';e.textContent='No log events yet. Waiting for bot.log...';root.append(e)}else{for(const line of lines)addLogLine(root,line);$('log-count').textContent=lines.length+' EVENTS';root.scrollTop=root.scrollHeight}}catch(e){root.textContent='Unable to load host logs: '+e.message}}
-loadStatus();refreshLogs();setInterval(loadStatus,4000);setInterval(refreshLogs,2500);
+async function refreshLogs(){
+ const root=$('logs');
+ try{
+  const r=await fetch('/logs?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
+  const raw=await r.text();const lines=raw.split(String.fromCharCode(10)).map(x=>x.replaceAll(String.fromCharCode(13),'')).filter(x=>x.trim()).slice(-300);
+  root.replaceChildren();
+  if(!lines.length){const e=document.createElement('div');e.className='empty';e.textContent='No log events yet. Waiting for bot.log...';root.append(e)}
+  else{for(const line of lines)addLogLine(root,line);$('log-count').textContent=lines.length+' EVENTS';root.scrollTop=root.scrollHeight}
+ }catch(e){$('log-count').textContent='RECONNECTING';/* Keep the last good log cards visible during a temporary host/network failure. */}
+}
+loadOverview();refreshLogs();setInterval(loadOverview,5000);setInterval(refreshLogs,3000);
 </script></body></html>"""
 PAGE_BYTES = PAGE.encode("utf-8")
 
@@ -120,8 +149,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-        elif self.path.startswith("/api/status"):
-            self._json(200, {"symbols": SYMBOLS, "enabled": self._read_enabled()})
+        elif self.path.startswith("/api/overview"):
+            equity = None
+            mode = "WAIT"
+            updated = ""
+            try:
+                with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+                    f.seek(0, 2)
+                    size = f.tell()
+                    f.seek(max(0, size - 200000))
+                    lines = f.read().splitlines()
+                for line in reversed(lines):
+                    if line.startswith("EQUITY|"):
+                        parts = line.split("|", 3)
+                        if len(parts) >= 4:
+                            updated, raw_equity, mode = parts[1], parts[2], parts[3].upper()
+                            equity = float(raw_equity)
+                        break
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+            self._json(200, {"equity": equity, "mode": mode, "updated": updated})
         else:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
