@@ -75,7 +75,7 @@ h1{font-size:18px;letter-spacing:.08em;margin:0}.sub{color:var(--muted);font-siz
 .empty{padding:34px 12px;text-align:center;color:#789181;font-size:12px}
 @media(max-width:650px){body{padding:10px}.top{margin-bottom:10px}h1{font-size:15px}.equity-panel{padding:14px}.log-card{grid-template-columns:1fr 1fr 1fr;gap:8px;padding:11px}.log-time{grid-column:1}.log-kind{grid-column:2}.log-mode{grid-column:3;text-align:right}.log-side{grid-column:1}.log-symbol{grid-column:2/-1}.log-data{grid-column:1/-1;gap:8px}.log-message{grid-column:1/-1}}
 </style></head><body><main class="wrap">
-<header class="top"><div class="brand"><div class="mark">DX</div><div><h1>DEEPX CONTROL</h1><div class="sub">Live execution console</div></div></div><div class="live"><i class="pulse"></i><span>LIVE HOST LOG</span></div></header>
+<header class="top"><div class="brand"><div class="mark">DX</div></div><div class="live"><i class="pulse"></i><span>LIVE HOST LOG</span></div></header>
 <section class="panel"><div class="equity-panel"><div><div class="equity-label">LIVE ACCOUNT EQUITY</div><div class="equity-value" id="equity-value">—</div><div class="hint" id="equity-updated">Waiting for account data</div></div><div class="mode-pill mode-wait" id="mode-pill">WAIT</div></div></section>
 <section class="panel"><div class="panel-head"><div><div class="panel-title">LIVE ACTIVITY</div><div class="hint">ONE FORMAT · LIVE EXECUTION EVENTS</div></div><div class="log-head-right"><span class="pulse"></span><span id="log-count">0 EVENTS</span></div></div><div id="logs"><div class="empty">Waiting for host logs...</div></div></section>
 </main><script>
@@ -119,7 +119,7 @@ async function refreshLogs(){
  const root=$('logs');
  try{
   const r=await fetch('/logs?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
-  const raw=await r.text();const lines=raw.split(String.fromCharCode(10)).map(x=>x.replaceAll(String.fromCharCode(13),'')).filter(x=>x.trim()).slice(-20);
+  const raw=await r.text();const lines=raw.split(String.fromCharCode(10)).map(x=>x.replaceAll(String.fromCharCode(13),'')).filter(x=>x.trim()&&!x.startsWith('EQUITY|')&&!x.includes('| Equity Mode |')).slice(-20);
   root.replaceChildren();
   if(!lines.length){const e=document.createElement('div');e.className='empty';e.textContent='No log events yet. Waiting for bot.log...';root.append(e)}
   else{for(const line of lines)addLogLine(root,line);$('log-count').textContent=lines.length+' EVENTS';root.scrollTop=root.scrollHeight}
